@@ -1,0 +1,4 @@
+SOURCE-REVISION export-subst
+vendor/OPENXR-LICENSE -text whitespace=cr-at-eol
+vendor/JSONCPP-LICENSE -text whitespace=cr-at-eol
+vendor/openxr_loader.dll binary

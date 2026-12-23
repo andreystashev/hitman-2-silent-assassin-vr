@@ -1,13 +1,22 @@
-*.exe
-*.dll
-*.zip
-*.ini
-*.log
-*.dmp
-*.bmp
-*.tmp
-recordings/
 .cache-build/
+dist-vr-hitman2-0.1/
+dist-vr-hitman2-*/
+*.log
+Hitman2VR-performance.jsonl
+recordings/
+*.status.json
+*-status.json
+*-status.tmp
 __pycache__/
-installer-build.json
-BUILD-INFO.json
+*.py[cod]
+.audio-route.state
+dist-installer/
+dist-public*/
+Hitman2VR-*.zip
+
+# Locally installed build inputs.
+/tools/
+/build/openxr-loader-*/
+
+# Obsolete generated packages remain recoverable outside the active workspace.
+trash/

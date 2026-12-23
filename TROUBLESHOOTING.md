@@ -1,73 +1,41 @@
-# Troubleshooting
+# Launch and connection checks
 
-## Steam waits before starting the game
+Start Steam and make sure the official game starts normally before using VR.
+Select the actual installed hitman2.exe; renamed or modified executables are
+rejected because the mod uses verified game-specific hooks.
 
-The launcher asks the installed Steam client to start App **6850**. Steam may wait for a launch confirmation, cloud/update response or another prompt before it creates the game process. The launcher reports a known pending confirmation and waits for up to 120 seconds.
+Steam can wait for a launch confirmation before opening the game, especially
+when SteamVR is active. Check Steam on the monitor and in the headset, and
+respond to its confirmation. The launcher reports this wait rather than
+silently starting a second game. If the game opens after the launcher's timeout,
+close that instance and start it again through Hitman2VR.exe.
 
-Check Steam on the **monitor and in the headset/dashboard**, and respond to its actual prompt. An ordinary game window opening is expected when `Window 1` is configured; VR output comes from the mod's separate host.
+If the headset receives no frames, check the selected connection and confirm
+that its PC runtime is installed and the headset is connected. Automatic prefers
+the installed Meta runtime; choose SteamVR or VDXR explicitly when using them.
+A custom OpenXR runtime can be selected without changing global registration.
 
-If Steam starts the game only after the launcher's timeout, close that instance and start again through **Hitman 2 VR → Save & play**. Starting the game directly from Steam does not by itself load the VR mod.
 
-## No image in the headset
+Original and DXVK require the game's original RenderD3D.dll. OpenGL is an
+experimental alternative. Renderer trials restore their temporary changes when
+the game exits. Do not switch a renderer while the game or VR host is running.
 
-1. Confirm the PC VR application is running and its headset/controllers are connected.
-2. Select the matching explicit connection in the mod: Meta, VDXR or SteamVR. Automatic can choose installed Meta software when you intended another runtime.
-3. Keep both VR hosts and the OpenXR loader with the rest of the package. Re-run the installer to repair missing files.
-4. Wear the headset and bring the game app to the foreground in the selected runtime. A running desktop game alone does not confirm that the VR host is ready.
+The game controls its resolution. If fullscreen startup reports that Direct3D
+cannot create a device, a tested workaround is Window 1 in the game's hitman2.ini.
+The transport supports frames up to 8192x8192 per eye, but this does not guarantee
+that the original game, driver and selected runtime can run every display mode.
 
-A message that no headset is connected to VDXR does not establish a VDXR defect when the headset is currently connected through SteamVR. Connect through the selected software before retrying. The generic OpenXR profile follows the active runtime unless you supply a valid x64 runtime JSON.
+For windowed DXVK, d3d9.presentInterval = 0 in the game's dxvk.conf disables its
+presentation synchronization. Preserve any other settings in an existing file.
 
-## The executable or renderer is rejected
+Logs and status files are written beside the mod. Show-Hitman2VR-Performance.cmd
+summarizes recorded performance. Compare the same scene and resolution.
 
-Use the supported original `hitman2.exe` and native renderer from the same installation. See [exact supported hashes](INSTALLATION.md#supported-game-builds). Restore altered game files through the store if necessary. Do not copy an executable or renderer from another person's installation, and do not bypass the checks by renaming files.
+On12 GPU: if the prerequisite check fails, its diagnostic names the unavailable
+component. Select Original to use the existing renderer. On12 scene transport
+falls back to CPU for menus, optics, unsupported formats or unavailable sharing.
 
-Code-changing patches and graphics wrappers can conflict with the game-specific hooks. Test Original with a clean supported game before adding other modifications.
-
-## Interrupted renderer session or concurrent launch
-
-Close the game and its host before switching renderers. A valid unfinished OpenGL journal is automatically recovered on the next mod launch. An invalid checksum, unexpected renderer value or changed backup is reported and retained.
-
-Keep the complete mod and its backup available if recovery fails. Do not delete a journal or replace its hashes just to remove the error. A second launch for the same game path is blocked while the first launch/session owns it.
-
-## Direct3D device or high-resolution startup error
-
-First confirm that the original game can use the selected mode without VR. A native fullscreen failure can occur before any frame reaches the mod. `Window 1` in the game's `hitman2.ini` is a tested workaround; see [resolution setup](INSTALLATION.md#rendering-and-resolution).
-
-The frame transport accepts sizes up to 8192×8192 per eye, but that is a capacity limit, not a guarantee of game/driver/runtime compatibility or FPS. Higher resolution increases readback, copying and upload work. The launcher does not automatically force 4K or change the monitor mode.
-
-## Low FPS, flickering or different renderer results
-
-Start with **Original (recommended)**. Compare the same scene, view, resolution, weapon and night-vision state when testing DXVK or OpenGL. Restart after switching; do not mix renderer files manually.
-
-OpenGL draws the native monitor view plus stereo views and can be substantially slower. Its reported black-floor and close texture/draw-distance issues remain experimental-path limitations. Original/DXVK and OpenGL also count new stereo images differently: Original/DXVK alternate eyes, so 60 game frames are approximately 30 new stereo pairs. VR-host submission cadence can repeat existing images and is not the game's rendering FPS.
-
-`Show-Hitman2VR-Performance.cmd` summarizes local per-session measurements. For windowed DXVK synchronization, see the `d3d9.presentInterval` setting in [installation](INSTALLATION.md#rendering-and-resolution). Headset refresh and reprojection remain runtime-controlled.
-
-## Audio
-
-Check the selected connection and its headset audio output. The mod routes the game, rather than changing Windows' global default output or microphone. With several endpoints active, automatic selection can be ambiguous. A game audio session opened before changing routing may need a game restart.
-
-## Recording footage
-
-Run `Record-Hitman2-VR.cmd` from the installed mod folder. The normal recording path includes the game and mod composition, menus and cutscenes. It writes a continuous **1920×1080 MP4**, at 60 FPS output by default, even when the game renders above 1080p. Output FPS does not create missing source motion frames.
-
-Recording requires your own **Python 3**, **FFmpeg**, and the Python `numpy` and `soundcard` packages for audio. These are optional separate installations, not required to play the mod and not bundled by the installer. FFmpeg can be on PATH or in a supported existing Virtual Desktop Streamer installation.
-
-The default output folder is `recordings` beside the mod. Focus the recording console and press **Enter** or **Q**, or use **Ctrl+C**, to finish. Wait for the final save message before closing it. Options are available through `Record-VR.ps1`, including `-NoAudio`, `-Seconds` and `-Output`; `-GameOnly` is a diagnostic view that omits the full mod composition.
 
 ## Reporting an issue
 
-Include:
-
-- **Alpha 2 RC1**, Steam/GOG build, headset and controllers.
-- Connection profile/runtime, renderer and game resolution/window mode.
-- The mission, outfit, weapon and steps needed to reproduce the problem.
-- Whether it appears on the monitor, in the headset, in gameplay or only in a menu/cutscene.
-
-Logs and status files are saved locally beside the mod. Review them before attaching excerpts: they can contain local paths or device information. Nothing is uploaded automatically. Do not post the game executable, original assets, credentials or a memory dump in a public issue.
-
-## On12 and action-camera diagnostics
-
-An On12 prerequisite failure names the unavailable component. Select Original to use the existing renderer. Restore-Hitman2-On12.cmd restores a managed On12 installation after an interrupted session, with the game and host closed.
-
-For camera-transition reports, include the mission, action and whether it was cancelled. The cameraState diagnostic includes the native mode stack and returnPops/returnReacquisitions. A completed action waits for a stable idle state before recovery; active native operations are preserved. Game FPS and host submissions alone do not establish newly displayed stereo-image FPS.
+Include the mod version, Steam or GOG edition, mission, connection, GPU, renderer and steps to reproduce the issue. Check Hitman2VR.log and Hitman2VRHost.log in the mod folder. Remove personal paths and device details before sharing excerpts. Keep memory dumps and game files private.

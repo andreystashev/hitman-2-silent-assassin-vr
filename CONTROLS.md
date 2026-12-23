@@ -1,65 +1,31 @@
-# Controller controls
+# Controls
 
-Names below use the Meta Touch layout. OpenXR profiles map corresponding controls to the same actions; other controllers may need runtime binding adjustments. **Controller help** is enabled by default and displays compact labels beside the hands.
+Button names follow the Meta Touch layout. OpenXR controllers use the corresponding bindings.
 
-## Gameplay
-
-| Input | Action |
+| Input | In a mission |
 | --- | --- |
-| Left stick | Move relative to the viewing direction. |
-| Left stick click | Toggle sprint. Sneaking, crouching and starting a body drag cancel sprint. |
-| Right stick | Turn. |
-| Right stick click | Open/close the native inventory. |
-| Hold right stick click | Recenter after about 650 ms. |
-| Right trigger | Fire/use the right-hand weapon. Melee uses the game's native attack rules. |
-| Left trigger | Fire the left-hand firearm. |
-| A | Request the game's native reload. Automatic reload is enabled by default. |
-| B tap | Toggle sneak posture. |
-| B hold | Latch crouch after about 450 ms; press B again to clear the posture. |
-| Hold X | Show contextual actions and health/ammunition information beside the left hand. Use a stick to select; release X to perform the selected native action. |
-| Y tap | Holster/unholster. |
-| Y hold | Drop the held item after about 650 ms. |
-| Grip near the other held weapon | Transfer a supported weapon to the receiving hand. Release the triggers before transferring. |
-| Hold left grip near a right-held long gun's fore-end | Support the weapon with the second hand; release to stop supporting it. |
-| Menu | Open the original pause menu. |
+| Left stick / click | Move / toggle sprint |
+| Right stick | Turn, or adjust zoom while looking through a scope |
+| B tap / hold | Sneak / crouch |
+| Trigger | Fire or use the item in that hand |
+| Grip | Pick up a supported item, take a weapon from a shoulder or support a long gun |
+| Hold Y | Show the action list and equipment HUD. Choose an action with the stick and release Y to use it. |
+| A / X | Release the right / left magazine during physical reloads |
+| Menu | Pause or return from a panel |
+| F7 / F9 | Recenter / toggle headset output |
 
-Separate firearms use their respective triggers. When one weapon is reloading, the other can fire if its own native weapon state permits it. Reloads use the game's ammunition and animation systems; physical magazine manipulation is not provided.
+## Hands and inventory
 
-Use the original action list for nearby pickups, doors, disguises, body interactions and other contextual actions. The preview does not make every world object physically grabbable. The headset's system button retains its runtime function.
+Release Grip at a shoulder to stow an item. Each shoulder holds one large weapon and can also hold compact items. With an identical gun already in that slot, the spare gun contributes its remaining rounds to the reserve. Release away from a shoulder to drop the item.
 
-## Inventory and native menus
+Hold Y and select Inventory to bring up the wrist inventory. Keep Y held to browse. Push the right stick down to return to actions, or release Y to close. Use the action list for scripted interactions, the map and mission briefing.
 
-| Input | Action |
-| --- | --- |
-| Either stick | Navigate entries. |
-| A / right trigger | Confirm or equip. |
-| B / Menu | Back or close. Right stick click also closes the inventory. |
-| X / Y in native menu panels | Change tabs/focus groups where supported. |
+## Reloading
 
-In Load/Save screens, **Y** can switch between the scrolling save list and the lower controls, including **Cancel**. Release a held input after changing context, then press again for the next action.
+With physical reloads enabled, release the magazine, take a replacement from the belt with the free hand, seat it and operate the slide or charging handle when required. Grip the fore-end to steady a long gun after reloading.
 
-## Actions, map and briefing
+Open a break-action shotgun or revolver and bring rounds from the belt to the empty chambers. An unfired barrel keeps its shell. For button-based reloading, disable **Physical reload** in VR settings.
 
-Hold **X** for the hand-adjacent action list. **Map** and **Mission briefing** are available there alongside the game's contextual actions. Select with a stick and release X to activate.
+## Recording
 
-| Map input | Action |
-| --- | --- |
-| Left stick | Pan the map. |
-| Right stick | Navigate map buttons. |
-| A | Activate the selected button or floor-picker entry. |
-| Right trigger / left trigger | Zoom in / out. |
-| B / Menu | Back from a submenu or close the map. |
-
-Briefing and other native panels use stick navigation, A/right trigger to confirm and B/Menu to go back.
-
-## Sniper optics, binoculars and night vision
-
-Bring a supported **right-hand scoped rifle** toward the headset to enter its native scope view. Lower it to leave. The support grip by itself does not select the scope. Use the **right stick up/down** for optic zoom and **B/Menu** to exit; reloading also leaves the rifle optic. Binoculars retain the game's optical mode.
-
-Night vision remains a native equipment/action feature and is presented through the VR renderer. Optional weapon crosshair markers are separate from sniper optics; the release defaults to crosshairs off.
-
-## Cutscenes and keyboard fallbacks
-
-Movies and scripted cameras use a virtual screen. **A**, **B**, **Menu** or the **right trigger** requests the game's native skip/back action when that sequence permits it.
-
-**F7** recenters the view. **F9** toggles headset output while the game is focused. VR starts automatically on launching the mod. The original keyboard/mouse controls and save system remain available.
+Start the game, open `Record-Hitman2-VR.cmd` and wait for Ready. Press Shift+F10 to start and Shift+F11 to stop. Press Q in the recorder console to exit. The optional recorder uses Python and FFmpeg. Clips go to the mod's `recordings` folder.

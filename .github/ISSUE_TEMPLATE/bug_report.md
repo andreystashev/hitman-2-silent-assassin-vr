@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a reproducible problem with the Alpha1 preview
+about: Report a reproducible problem with Hitman 2 VR
 title: ''
 labels: bug
 assignees: ''
@@ -12,7 +12,7 @@ assignees: ''
 - Headset and controller models:
 - Connection profile (Automatic / Meta / VDXR / SteamVR / OpenXR):
 - PC VR application/runtime version:
-- Renderer (Original / DXVK / OpenGL):
+- Renderer (Original / Original WGC / DXVK / OpenGL / On12):
 - GPU and driver:
 - Game resolution and windowed/fullscreen mode:
 - Custom runtime JSON selected (yes/no; omit private folder names):
