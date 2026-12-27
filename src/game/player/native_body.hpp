@@ -4,6 +4,7 @@
 #include <cstring>
 #include "native_camera_math.hpp"
 #include "h2_skeleton.hpp"
+#include "game/h2_geometry_layout.hpp"
 
 // Read-only H2 GOG player geometry. Unlike Blood Money's SDK,
 // ZGEOM+4 is a name; its BaseGeom is at +8. BaseGeom rows use reversed X/Z
@@ -27,6 +28,9 @@ inline Vec3 Transform(const Basis& matrix, Vec3 vector) {
     return Add(Add(Scale(matrix.right, vector.x), Scale(matrix.up, vector.y)),
                Scale(matrix.forward, vector.z));
 }
+// ZBaseGeom::GetRootTM traverses the native parent at +0x50. A single
+// checked transfer supplies the local pose and that parent for each node.
+using RootNode = H2GeometryLayout::TransformNode;
 template <class Reader> bool WorldRoot(std::uintptr_t player, Reader read, CameraPose& output) {
     std::uintptr_t geometry = 0, visited[32]{};
     if (!player || !read(player + 8, geometry) || !geometry)
@@ -41,16 +45,21 @@ template <class Reader> bool WorldRoot(std::uintptr_t player, Reader read, Camer
             if (visited[i] == geometry)
                 return false;
         visited[depth++] = geometry;
-        Basis local;
-        Vec3 translation;
+        RootNode node{};
+        CameraPose local;
         std::uintptr_t parent = 0;
-        if (!read(geometry, local) || !read(geometry + 0x24, translation) || !read(geometry + 0x50, parent) ||
-            !ValidateBasis(local, .05f) || !Finite(translation))
+        if (read(geometry, node)) {
+            local = node.local;
+            parent = node.parent;
+        } else if (!read(geometry, local.basis) || !read(geometry + 0x24, local.position) ||
+                   !read(geometry + 0x50, parent))
             return false;
-        next.basis.forward = Transform(local, next.basis.forward);
-        next.basis.up = Transform(local, next.basis.up);
-        next.basis.right = Transform(local, next.basis.right);
-        next.position = Add(Transform(local, next.position), translation);
+        if (!ValidatePose(local, .05f))
+            return false;
+        next.basis.forward = Transform(local.basis, next.basis.forward);
+        next.basis.up = Transform(local.basis, next.basis.up);
+        next.basis.right = Transform(local.basis, next.basis.right);
+        next.position = Add(Transform(local.basis, next.position), local.position);
         geometry = parent;
     }
     if (!ValidatePose(next, .05f))
@@ -128,6 +137,19 @@ bool ReadEyeAnchor(std::uintptr_t image, std::uintptr_t player, Reader read, Eye
 // Optional standing-axis experiment. It discards native crouch/sneak forward
 // head translation as well as gait motion, so it must not replace the current
 // anatomical eye by default. Action observers always retain their raw eyes.
+inline bool StabilizeGameplayLateral(EyeAnchor& anchor, bool ordinaryGameplay) {
+    if (!ordinaryGameplay || !anchor.animated || !anchor.eyes || !anchor.standingEyes ||
+        !ValidatePose(anchor.root, .05f) || !Finite(anchor.eyeLocal) || !Finite(anchor.standingEyeLocal))
+        return false;
+    auto local = anchor.eyeLocal;
+    local.x = anchor.standingEyeLocal.x;
+    const auto world = Add(anchor.root.position, Transform(anchor.root.basis, local));
+    if (!Finite(world))
+        return false;
+    anchor.eyeLocal = local;
+    anchor.eyeWorld = world;
+    return true;
+}
 inline bool StabilizeGameplayEyes(EyeAnchor& anchor, bool ordinaryGameplay, bool enabled = true) {
     if (!enabled || !ordinaryGameplay || !anchor.animated || !anchor.eyes || !anchor.standingEyes ||
         !ValidatePose(anchor.root, .05f) || !Finite(anchor.eyeLocal) || !Finite(anchor.standingEyeLocal))

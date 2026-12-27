@@ -477,7 +477,7 @@ bool PublishNativeFrame(const std::uint8_t* bgra, bool opaque, std::uint32_t wid
     metadata.height = height;
     metadata.stride = width * 4;
     metadata.tick = GetTickCount();
-    if (nativeContext == VRIPC::kInputOptic || nativeContext == VRIPC::kInputBinocular) {
+    if (VRIPC::OpticalContext(nativeContext)) {
         scenePairCounter.Reset();
         dxvkLeft = {};
         dxvkRetryCpu = false;
@@ -600,21 +600,59 @@ bool OnTransportFrame(IDirect3DDevice8* device, D3D8Timing::Sample& timing, void
         dxvkLoading = false;
         Log("DXVK: capture resumed after native scene loading.");
     }
+    if (!VRBridge::Ready())
+        return true; // No consumer can accept a CPU readback yet.
     const auto frame = NativeCamera::CurrentFrame();
     const bool firstPersonCut = context == VRIPC::kInputCinematic && frame.firstPersonSequence;
     const bool carousel = context == VRIPC::kInputInventory && NativeInventory::Active();
-    if (!nativeInstalled || !settings.stereoMode || !VRBridge::Ready() ||
-        (context != VRIPC::kInputGame && context != VRIPC::kInputUnknown && !carousel && !firstPersonCut)) {
-        if (wgcSystem)
-            H2Wgc::Idle();
-        return false;
-    }
+    const bool menu =
+        context != VRIPC::kInputGame && context != VRIPC::kInputUnknown && !carousel && !firstPersonCut;
     const auto cameraTick = NativeCamera::GameplayCameraTick();
-    if (!cameraTick || GetTickCount() - cameraTick >= 250 || !frame.cameraApplied ||
-        !frame.projectionApplied || !frame.tracking.valid) {
+    const bool recentCamera = cameraTick && GetTickCount() - cameraTick < 250;
+    const bool scene = nativeInstalled && settings.stereoMode && !menu && recentCamera &&
+                       frame.cameraApplied && frame.projectionApplied && frame.tracking.valid;
+    if (!scene) {
         if (wgcSystem)
             H2Wgc::Idle();
-        return false;
+        if (!nativeInstalled)
+            return false;
+        const bool pendingScene =
+            settings.stereoMode && !menu && (context != VRIPC::kInputUnknown || recentCamera);
+        if (pendingScene) {
+            // During an incomplete native camera transition, the previous
+            // complete headset image is still preferable to a CPU readback
+            // of a partially rendered scene or a transient flat frame.
+            inputContext = carousel         ? VRIPC::kInputInventory
+                           : firstPersonCut ? VRIPC::kInputCinematic
+                                            : VRIPC::kInputGame;
+            VRBridge::SetInputContext(inputContext.load());
+            scenePairCounter.Reset();
+            dxvkLeft = {};
+            dxvkRetryCpu = false;
+            ++incompleteFrames;
+            return true;
+        }
+        VRIPC::EyeMetadata panel{};
+        panel.tick = GetTickCount();
+        panel.frameId = GetTickCount64();
+        panel.poseValid = VRIPC::OpticalContext(context)   ? VRIPC::kScopeFrame
+                          : NativeCamera::StockMenuPanel() ? VRIPC::kGpuStockMenuFrame
+                                                           : VRIPC::kUiFrame;
+        const auto result = D3D8GPU::Try(reinterpret_cast<IUnknown*>(device), 0, panel);
+        if (result == D3D8GPU::Result::Fallback)
+            return false;
+        inputContext = carousel                ? VRIPC::kInputInventory
+                       : firstPersonCut        ? VRIPC::kInputCinematic
+                       : !menu && recentCamera ? VRIPC::kInputGame
+                       : menu                  ? context
+                                               : VRIPC::kInputMenu;
+        VRBridge::SetInputContext(inputContext.load());
+        scenePairCounter.Reset();
+        dxvkLeft = {};
+        dxvkRetryCpu = false;
+        if (result == D3D8GPU::Result::Published && panel.poseValid != VRIPC::kScopeFrame)
+            ++panelFrames;
+        return true;
     }
     if (dxvkStereo) {
         if (frame.eye == 0)
@@ -1314,25 +1352,32 @@ void WriteStatus(bool installed) {
     }
     std::fputc(']', f);
     const auto items = NativeWorldItems::Snapshot();
-    std::fprintf(
-        f,
-        ",\"trackedMelee\":{\"installed\":%s,\"swings\":[%lu,%lu],\"contacts\":[%lu,%lu],\"hits\":[%lu,%lu],"
-        "\"weapon\":%u,\"target\":%u,\"suppressedAttacks\":%lu,\"fistHits\":[%lu,%lu],\"fistKnockouts\":%lu,"
-        "\"throwKnockouts\":%lu,\"knockoutAnimations\":%lu,\"throwAnimations\":%lu}",
-        melee.installed ? "true" : "false", melee.swings[0], melee.swings[1], melee.contacts[0],
-        melee.contacts[1], melee.hits[0], melee.hits[1], melee.lastWeapon, melee.lastTarget,
-        melee.suppressedAttacks, melee.fistHits[0], melee.fistHits[1], melee.fistKnockouts,
-        melee.throwKnockouts, melee.knockoutAnimations, melee.throwAnimations);
+    std::fprintf(f,
+                 ",\"trackedMelee\":{\"installed\":%s,\"swings\":[%lu,%lu],\"contacts\":[%lu,%lu],\"hits\":[%"
+                 "lu,%lu],\"weapon\":%u,\"target\":%u,\"suppressedAttacks\":%lu,\"fistHits\":[%lu,%lu],"
+                 "\"fistKnockouts\":%lu,\"throwKnockouts\":%lu,\"knockoutAnimations\":%lu,"
+                 "\"throwAnimations\":%lu,\"pointBlankInstalled\":%s,\"pointBlankRedirects\":%lu}",
+                 melee.installed ? "true" : "false", melee.swings[0], melee.swings[1], melee.contacts[0],
+                 melee.contacts[1], melee.hits[0], melee.hits[1], melee.lastWeapon, melee.lastTarget,
+                 melee.suppressedAttacks, melee.fistHits[0], melee.fistHits[1], melee.fistKnockouts,
+                 melee.throwKnockouts, melee.knockoutAnimations, melee.throwAnimations,
+                 melee.pointBlankInstalled ? "true" : "false", melee.pointBlankRedirects);
     std::fprintf(
         f,
         ",\"worldItems\":{\"holsters\":[%u,%u],\"stored\":[%u,%u],\"drawn\":[%u,%u],"
         "\"released\":[%u,%u],\"releaseMetresPerSecond\":[%.3f,%.3f],\"draggedBodies\":[%u,%u],"
-        "\"draggedLimbs\":[%u,%u],\"bodyGrabs\":[%u,%u],\"bodyReleases\":[%u,%u],\"boundaryExclusions\":%u}",
+        "\"draggedLimbs\":[%u,%u],\"bodyGrabs\":[%u,%u],\"bodyReleases\":[%u,%u],\"boundaryExclusions\":%u,"
+        "\"indexedPickups\":%s,\"indexedItems\":%u,\"indexRebuilds\":%u,\"pickupQueries\":%u,"
+        "\"pickupQueryMicros\":%llu,"
+        "\"inventoryListVerified\":%s,\"directInventoryReads\":%u,\"messageInventoryReads\":%u}",
         items.holsters[0], items.holsters[1], items.stored[0], items.stored[1], items.drawn[0],
         items.drawn[1], items.released[0], items.released[1], items.releaseMetresPerSecond[0],
         items.releaseMetresPerSecond[1], items.draggedBodies[0], items.draggedBodies[1],
         items.draggedLimbs[0], items.draggedLimbs[1], items.bodyGrabs[0], items.bodyGrabs[1],
-        items.bodyReleases[0], items.bodyReleases[1], items.boundaryExclusions);
+        items.bodyReleases[0], items.bodyReleases[1], items.boundaryExclusions,
+        items.indexedPickups ? "true" : "false", items.indexedItems, items.indexRebuilds, items.pickupQueries,
+        items.pickupQueryMicros, items.inventoryListVerified ? "true" : "false", items.directInventoryReads,
+        items.messageInventoryReads);
     std::fprintf(
         f,
         ",\"headAnchors\":%llu,\"headAnchorStandingFallbacks\":%llu,\"headAnchorMissing\":%llu,"

@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "h2_skeleton_reader.hpp"
 #include "MinHook.h"
 #include "native_camera.hpp"
 #include "h2_gait_anchor.hpp"
@@ -119,6 +120,7 @@ std::uintptr_t RendererRva(std::uintptr_t legacy) {
 // the first three values of the original stack survive both pushes.
 std::array<std::uint32_t, 3> ownedOriginalStack{};
 bool ownedStackValid = false;
+std::uint32_t observedMissionGeneration = 0;
 std::uintptr_t visibilityCamera = 0;
 std::atomic<bool> installed{false};
 std::atomic<bool> hitAnimationHookInstalled{false};
@@ -209,6 +211,7 @@ std::atomic<DWORD> gameplayTick{0};
 std::atomic<std::uintptr_t> uiObject{0};
 std::atomic<DWORD> uiTick{0};
 SRWLOCK frameLock = SRWLOCK_INIT;
+std::atomic<std::uint32_t> frameRevision{0};
 NativeCamera::Frame frame;
 NativeCamera::AnchorWitness anchorWitness;
 struct GameplayView {
@@ -264,6 +267,10 @@ unsigned CameraAction(std::uintptr_t player, unsigned mode, unsigned action) {
     if (mode != 1 || action != 1)
         return action;
     const auto read = [](auto at, auto& value) { return Read(at, value); };
+    // A transient action level can outlive its native queued operation.
+    // Ordinary first-person locomotion keeps its tracked hands in that gap.
+    if (H2ViewPolicy::StaleLocomotionAction(image, player, read))
+        return 0;
     H2AnimationState::Ownership ownership;
     H2HandLayout::Hand hands[2];
     if (!H2AnimationState::Capture(image, player, read, ownership) ||
@@ -294,17 +301,6 @@ unsigned CameraAction(std::uintptr_t player, unsigned mode, unsigned action) {
         return action;
     return 0;
 }
-struct BodyReader {
-    template <class T> bool operator()(std::uintptr_t at, T& value) const { return Read(at, value); }
-    bool ReadDefinitions(std::uintptr_t at, H2Skeleton::Definition* definitions, unsigned count) const {
-        const SIZE_T bytes = static_cast<SIZE_T>(count) * sizeof(*definitions);
-        SIZE_T got = 0;
-        return at && count >= 2 && count <= H2Skeleton::MaximumBones &&
-               ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(at), definitions, bytes,
-                                 &got) &&
-               got == bytes;
-    }
-};
 bool Matching(std::uintptr_t at, const unsigned char* signature, std::size_t count) {
     unsigned char bytes[64]{};
     SIZE_T got = 0;
@@ -430,6 +426,7 @@ void Save(const NativeCamera::Frame& value, const NativeCamera::AnchorWitness* w
     frame = value;
     if (witness)
         anchorWitness = *witness;
+    frameRevision.fetch_add(1, std::memory_order_release);
     ReleaseSRWLockExclusive(&frameLock);
 }
 void SaveGameplayView(std::uintptr_t player, std::uint32_t recenter, DWORD tick, const CameraPose& pose,
@@ -693,16 +690,15 @@ bool CaptureCaption(RootHudPass& pass, HudSprite sprite) {
         return append(capture.part);
     for (unsigned i = 0; i < pass.captions.size(); ++i) {
         for (auto widget : pass.captions[i].layers) {
-            // Each font page has a texture and a separate sprite list.
+            // The native widget submits geometry from +0x40 and textures
+            // from +0x3c. The two allocations need not be adjacent, in
+            // particular for the multiline message and its dark outline.
             struct Pages {
                 unsigned count;
-                std::uintptr_t list;
+                std::uintptr_t textures, geometry;
             } pages{};
-            if (!widget || !Read(widget + 0x38, pages) || !pages.list || !pages.count || pages.count > 32)
-                continue;
-            const auto first = pages.list + pages.count * sizeof(std::uintptr_t);
-            const auto offset = sprite.geometry - first;
-            if (offset % 8 || offset / 8 >= pages.count)
+            if (!widget || !Read(widget + 0x38, pages) ||
+                !H2WristHud::OwnsPageSprite(pages.geometry, pages.count, sprite.geometry))
                 continue;
             return append(i);
         }
@@ -729,10 +725,11 @@ void PaintCaptions(RootHudPass& pass) {
         }
         H2WristHud::Matrix matrix;
         Vec3 position;
-        const bool fit = H2WristHud::FitBillboards(d.matrix, d.origin, capture.bounds[i], target[i],
-                                                   d.origin.z, matrix, position);
-        originalSprites(pass.renderer, d.texture, fit ? &matrix : &d.matrix, fit ? &position : &d.origin,
-                        &d.velocity, d.flags, d.geometry);
+        // Every visible layer belongs to the relocated row. An empty or
+        // invalid native row must not leave an isolated outline on the HUD.
+        if (H2WristHud::FitBillboards(d.matrix, d.origin, capture.bounds[i], target[i], d.origin.z, matrix,
+                                      position))
+            originalSprites(pass.renderer, d.texture, &matrix, &position, &d.velocity, d.flags, d.geometry);
     }
 }
 std::uintptr_t __fastcall SpriteHook(void* renderer, void*, std::uintptr_t texture,
@@ -1213,7 +1210,7 @@ void __fastcall HudHook(void* self, void*, void* renderer, void* camera, const v
     const bool gameplay = context == VRIPC::kInputGame;
     const bool trackedInventory = context == VRIPC::kInputInventory && NativeInventory::Active();
     const bool sceneHud = (gameplay || trackedInventory || context == VRIPC::kInputCinematic ||
-                           context == VRIPC::kInputOptic || context == VRIPC::kInputBinocular) &&
+                           VRIPC::OpticalContext(context)) &&
                           VRBridge::Requested() && VRBridge::Ready() && Read(pass.hud, table) &&
                           table == image + H2ExeProfile::Rva(0x25D340);
     if (sceneHud && settings.nativeWristHud && current.cameraApplied && at == renderCamera && !menuPanel)
@@ -1508,15 +1505,18 @@ extern "C" void __cdecl Hitman2CameraApply(const std::uint32_t* saved) {
     std::memcpy(&optical.basis, reinterpret_cast<void*>(stack + 0x30), sizeof(Basis));
     std::memcpy(&optical.position, reinterpret_cast<void*>(stack + 0x14), sizeof(Vec3));
     const auto context = NativeCamera::InputContext();
-    if (settings.enabled && VRBridge::Ready() &&
-        (context == VRIPC::kInputOptic || context == VRIPC::kInputBinocular) &&
+    const auto nativeOptical = optical.basis;
+    if (settings.enabled && VRBridge::Ready() && VRIPC::OpticalContext(context) &&
         NativeOptic::Apply(source, optical, player)) {
         std::memcpy(reinterpret_cast<void*>(stack + 0x30), &optical.basis, sizeof(Basis));
+        std::memcpy(reinterpret_cast<void*>(stack + 0x14), &optical.position, sizeof(Vec3));
+        const float yaw = std::atan2(Dot(optical.basis.forward, nativeOptical.right),
+                                     Dot(optical.basis.forward, nativeOptical.forward));
         lastPlayer = player;
         gameplayTick = GetTickCount();
         pair.valid = false;
         bodyFollow.Disarm();
-        VRBridge::SetMovementYaw(0, 0);
+        VRBridge::SetMovementYaw(std::isfinite(yaw) ? yaw : 0.f, 0);
         NativeHands::Suspend(true);
         return;
     }
@@ -1544,6 +1544,29 @@ extern "C" void __cdecl Hitman2CameraApply(const std::uint32_t* saved) {
     if (!Read(player + 0x11E0, action) || !Read(player + 0x11EF, forced) ||
         !Read(player + 0x11F4, previousMode))
         return;
+    const auto resetMissionView = []() {
+        ownedFirstPerson = 0;
+        ownedStackValid = false;
+        gameplayBasisPlayer = 0;
+        actionEyes.Reset();
+        staleLeaseWatch.Reset();
+        operationObserver.Reset();
+        completedActionCamera.Reset();
+        actionLifecycle.Reset();
+        actionTracking.Reset();
+        actionViewActive = false;
+        pair.valid = false;
+        referenceValid = false;
+        gaitAnchor.Reset();
+        bodyFollow = {};
+        NativeHands::Suspend();
+    };
+    const auto missionGeneration = NativeWorldItems::MissionGeneration();
+    if (observedMissionGeneration != missionGeneration) {
+        observedMissionGeneration = missionGeneration;
+        resetMissionView();
+        WriteLog("H2 camera reset after native hero lifecycle event.");
+    }
     const bool dialogue = context == VRIPC::kInputCinematic && H2DialogCamera::Active();
     const bool playerCut = context == VRIPC::kInputCinematic &&
                            (action == 1 || (mode == 3 && actionViewActive &&
@@ -1563,7 +1586,7 @@ extern "C" void __cdecl Hitman2CameraApply(const std::uint32_t* saved) {
         actionTracking.Reset();
         actionViewActive = false;
         actionEyes.Reset();
-        const bool optic = context == VRIPC::kInputOptic || context == VRIPC::kInputBinocular;
+        const bool optic = VRIPC::OpticalContext(context);
         NativeHands::Suspend(optic);
         bodyFollow.Disarm();
         VRBridge::SetMovementYaw(0, 0);
@@ -1578,21 +1601,9 @@ extern "C" void __cdecl Hitman2CameraApply(const std::uint32_t* saved) {
         context == VRIPC::kInputGame && HealthyPlayer(player) && EmptyPlayerOperations(player)) {
         std::array<std::uint32_t, 5> fresh{};
         if (Read(player + 0x11f0, fresh) && fresh == std::array<std::uint32_t, 5>{3, 0, 0, 0, 0}) {
-            ownedFirstPerson = 0;
-            ownedStackValid = false;
-            gameplayBasisPlayer = 0;
-            actionEyes.Reset();
-            staleLeaseWatch.Reset();
-            operationObserver.Reset();
-            completedActionCamera.Reset();
-            actionLifecycle.Reset();
-            actionTracking.Reset();
-            actionViewActive = false;
-            pair.valid = false;
-            referenceValid = false;
-            gaitAnchor.Reset();
-            bodyFollow = {};
             NativeWorldItems::MissionRestarted(player);
+            observedMissionGeneration = NativeWorldItems::MissionGeneration();
+            resetMissionView();
             WriteLog("H2 camera reset on reused actor after mission restart.");
         }
     }
@@ -1784,8 +1795,8 @@ extern "C" void __cdecl Hitman2CameraApply(const std::uint32_t* saved) {
     const LONG ack = VRBridge::RecenterAck();
     NativeBody::EyeAnchor liveAnchor;
     const bool anchorRead =
-        settings.headBoneAnchor &&
-        NativeBody::ReadEyeAnchor(image, player, BodyReader{}, liveAnchor, settings.unitsPerMetre);
+        settings.headBoneAnchor && NativeBody::ReadEyeAnchor(image, player, H2Skeleton::ProcessReader{},
+                                                             liveAnchor, settings.unitsPerMetre);
     const Vec3 nativeEyeWorld = anchorRead ? liveAnchor.eyeWorld : Vec3{};
     const bool dragging = context == VRIPC::kInputGame && NativeWorldItems::BodyGripMask() != 0;
     bool stableEyeAnchor = false;
@@ -1797,7 +1808,9 @@ extern "C" void __cdecl Hitman2CameraApply(const std::uint32_t* saved) {
         }
         // Grabbing a limb must not switch from the current head pose to
         // standing XZ. Only use the drag fallback for missing skeleton frames.
-        if (NativeBody::StabilizeGameplayEyes(liveAnchor, !observer && !animated, settings.stabilizeEyeXZ)) {
+        const bool ordinary = !observer && !animated && mode == 1;
+        if (NativeBody::StabilizeGameplayEyes(liveAnchor, ordinary, settings.stabilizeEyeXZ) ||
+            NativeBody::StabilizeGameplayLateral(liveAnchor, ordinary)) {
             stableEyeAnchor = true;
             ++stableBodyAnchorFrames;
         }
@@ -2272,10 +2285,23 @@ bool Install(Settings value, Log log) {
     return true;
 }
 Frame CurrentFrame() {
-    AcquireSRWLockShared(&frameLock);
-    auto result = frame;
-    ReleaseSRWLockShared(&frameLock);
-    return result;
+    struct CachedFrame {
+        Frame value;
+        std::uint32_t revision = 0;
+        bool initialized = false;
+    };
+    static thread_local CachedFrame cache;
+    // Geometry callbacks ask for the same camera thousands of times per eye.
+    // A published revision allows those readers to reuse their private copy.
+    const auto revision = frameRevision.load(std::memory_order_acquire);
+    if (!cache.initialized || cache.revision != revision) {
+        AcquireSRWLockShared(&frameLock);
+        cache.value = frame;
+        cache.revision = frameRevision.load(std::memory_order_relaxed);
+        cache.initialized = true;
+        ReleaseSRWLockShared(&frameLock);
+    }
+    return cache.value;
 }
 void DrawWeaponOverlay(IDirect3DDevice8* device, const Frame& finished) {
     if (finished.cameraApplied)
@@ -2575,8 +2601,10 @@ long InputContext() {
     const auto optic = NativeOptic::Current(validPlayer ? player : 0);
     if (optic == NativeOptic::Mode::Rifle)
         return VRIPC::kInputOptic;
-    if (optic == NativeOptic::Mode::Binocular || optic == NativeOptic::Mode::Keyhole)
+    if (optic == NativeOptic::Mode::Binocular)
         return VRIPC::kInputBinocular;
+    if (optic == NativeOptic::Mode::Keyhole)
+        return VRIPC::kInputKeyhole;
     return validPlayer ? VRIPC::kInputGame : VRIPC::kInputUnknown;
 }
 bool MenuActive() {

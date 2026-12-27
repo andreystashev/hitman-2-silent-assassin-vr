@@ -20,6 +20,10 @@ Release Grip at a shoulder to stow an item. Each shoulder holds one large weapon
 
 Hold Y and select Inventory to bring up the wrist inventory. Keep Y held to browse. Push the right stick down to return to actions, or release Y to close. Use the action list for scripted interactions, the map and mission briefing.
 
+## Optics
+
+Raise a scoped rifle or binoculars to look through it. Move with the left stick and adjust zoom with the right stick. Lower the optic or release its Grip to leave the view. Grip releases in the other hand still drop held items.
+
 ## Reloading
 
 With physical reloads enabled, release the magazine, take a replacement from the belt with the free hand, seat it and operate the slide or charging handle when required. Grip the fore-end to steady a long gun after reloading.

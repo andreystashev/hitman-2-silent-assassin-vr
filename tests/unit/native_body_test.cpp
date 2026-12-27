@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 using namespace NativeCameraMath;
 struct Memory {
     std::map<std::uintptr_t, unsigned char> bytes;
@@ -42,6 +43,22 @@ struct BulkReader {
             if (!memory->Read(at + i * sizeof(*data), data[i]))
                 return false;
         return true;
+    }
+};
+struct BlockReader {
+    const Memory* memory;
+    unsigned* calls;
+    bool rejectBlocks;
+    template <class T> bool operator()(std::uintptr_t at, T& value) const {
+        ++*calls;
+        if constexpr (std::is_same_v<T, NativeBody::RootNode> ||
+                      std::is_same_v<T, H2Skeleton::PrimitiveFields>) {
+            if (rejectBlocks) {
+                value = {};
+                return false;
+            }
+        }
+        return memory->Read(at, value);
     }
 };
 void Check(bool ok, const char* message) {
@@ -107,7 +124,43 @@ int main() {
           "animated crouching head transforms through parents");
     Check(anchor.eyes && Close(anchor.eyeLocal, {2, 110, -12}),
           "named actual eyes, independent of Contracts bone IDs");
+    // The real BaseGeom and primitive headers are contiguous. Verify that
+    // batch reads are equivalent to the original sparse-field path.
+    NativeBody::RootNode baseNode{{identity, {}}, {}, static_cast<std::uint32_t>(parent)};
+    NativeBody::RootNode parentNode{{turned, {100, 10, 200}}, {}, 0};
+    m.Put(base, baseNode);
+    m.Put(parent, parentNode);
+    H2Skeleton::PrimitiveFields primitiveFields{8, {0, 0}, 0x2000, 0, 0x3000, 0x1000};
+    m.Put(resource + 0x100 + 0x84, primitiveFields);
+    unsigned blockCalls = 0;
+    CameraPose batchedRoot{}, scalarRoot{};
+    Check(NativeBody::WorldRoot(player, BlockReader{&m, &blockCalls, false}, batchedRoot) &&
+              blockCalls == 3 && Close(batchedRoot.position, anchor.root.position) &&
+              Close(batchedRoot.basis.forward, anchor.root.basis.forward),
+          "two native parent nodes need one complete transfer each");
+    blockCalls = 0;
+    Check(NativeBody::WorldRoot(player, BlockReader{&m, &blockCalls, true}, scalarRoot) && blockCalls == 9 &&
+              Close(scalarRoot.position, batchedRoot.position) &&
+              Close(scalarRoot.basis.forward, batchedRoot.basis.forward),
+          "failed complete pose reads retry fields without retaining partial bytes");
+    H2Skeleton::Metadata batchMeta, scalarMeta;
+    blockCalls = 0;
+    Check(H2Skeleton::Load(image, player, BlockReader{&m, &blockCalls, false}, batchMeta),
+          "contiguous primitive header loads the authored skeleton");
+    const auto batchReads = blockCalls;
+    blockCalls = 0;
+    Check(H2Skeleton::Load(image, player, BlockReader{&m, &blockCalls, true}, scalarMeta) &&
+              blockCalls == batchReads + 4 && batchMeta.count == scalarMeta.count &&
+              batchMeta.definitions == scalarMeta.definitions && batchMeta.lookup == scalarMeta.lookup &&
+              batchMeta.standing == scalarMeta.standing &&
+              !std::memcmp(batchMeta.definition.data(), scalarMeta.definition.data(),
+                           batchMeta.count * sizeof(H2Skeleton::Definition)),
+          "primitive header failure retries the four exact fields and preserves the definitions");
     const auto rawAnchor = anchor;
+    auto lateral = anchor;
+    Check(NativeBody::StabilizeGameplayLateral(lateral, true) &&
+              Close(lateral.eyeLocal, {anchor.standingEyeLocal.x, anchor.eyeLocal.y, anchor.eyeLocal.z}),
+          "gameplay eye lateral drift is removed without changing height or depth");
     Check(NativeBody::StabilizeGameplayEyes(anchor, true) && Close(anchor.eyeLocal, {0, 110, -8}),
           "explicit standing-axis option projects X/Z while retaining current eye height");
     Check(Close(anchor.eyeWorld,

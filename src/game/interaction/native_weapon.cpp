@@ -69,19 +69,34 @@ struct PhysicalMesh {
     CameraPose local{};
 };
 enum class Feed { Magazine, Tube, Belt, Crossbow };
+// ClassInit2 stores references to the live Slide and Clip clones. The root
+// and first child also identify attachment trees for weapons without clones.
+struct PartStamp {
+    std::uintptr_t root = 0, firstChild = 0;
+    struct {
+        std::uint32_t slide = 0, clip = 0;
+    } native;
+    bool operator==(const PartStamp& other) const {
+        return root == other.root && firstChild == other.firstChild && native.slide == other.native.slide &&
+               native.clip == other.native.clip;
+    }
+};
+bool nativePartRefsVerified = false;
 struct PhysicalGun {
     std::uintptr_t item = 0;
-    std::uint32_t reference = 0, dropTick = 0;
+    std::uint32_t reference = 0, typeReference = 0, dropTick = 0;
     Physical::State state;
     H2BreakAction::State breech;
     PhysicalMesh magazine, action, hinge, ejection;
+    PartStamp parts;
+    bool partsBound = false;
     std::uintptr_t alternateMagazine = 0, alternateAction = 0;
     H2FirearmGrip::Model model;
     CameraPose dropped{}, carryLocal{};
     Vec3 magazineCentre{};
     float floor = 0.f;
     bool measured = false, pistol = false, magazineAligned = false, breakAction = false, revolver = false;
-    bool slideLocked = false, slideControlled = false;
+    bool slideLocked = false, slideControlled = false, actionNeutralVerified = false;
     bool r93 = false, barrett = false;
     Feed feed = Feed::Magazine;
     int previousLoaded = -1;
@@ -910,6 +925,15 @@ bool Install(Settings value, Log log) {
             log("H2 weapon signatures differ; controller aiming refused.");
         return false;
     }
+    const unsigned char nativeSlide[] = {0x89, 0x86, 0xdb, 0,    0,    0, 0x8b, 0x16,
+                                         0x8b, 0xce, 0xff, 0x92, 0x2c, 3, 0,    0};
+    const unsigned char nativeClip[] = {0x89, 0x86, 0xdf, 0, 0, 0};
+    nativePartRefsVerified = Matching(0x76545, nativeSlide, sizeof nativeSlide) &&
+                             Matching(0x7658a, nativeClip, sizeof nativeClip);
+    if (log)
+        log(nativePartRefsVerified
+                ? "H2 native weapon attachment references verified."
+                : "H2 native weapon attachment references unavailable; using owned named parts.");
     const unsigned char bullet[] = {0x83, 0xEC, 0x74, 0x53, 0x56, 0x8B, 0xF1, 0x8B,
                                     6,    0x8D, 0x4C, 0x24, 0x1C, 0x51, 0x8B, 0xCE};
     if (!Matching(0x87CB0, bullet, sizeof bullet))
@@ -1143,27 +1167,48 @@ bool ReplaceReserve(std::uintptr_t player, std::uintptr_t item, int before, int 
 }
 bool CommitPhysical(std::uintptr_t player, std::uintptr_t item, unsigned hand, const Physical::Ammo& before,
                     const Physical::Ammo& after, bool createLooseReserve = false) {
-    std::uintptr_t gunTable = 0, loadedSetter = 0;
+    std::uintptr_t gunTable = 0, loadedSetter = 0, chamberSetter = 0;
     int current = 0;
     constexpr unsigned char loadedCode[] = {0x8b, 0x44, 0x24, 4, 0x89, 0x81, 0x96, 0, 0, 0, 0xc2, 4, 0};
+    // Stock SetBulletInChamber calls GetProjectilesInMagazine before
+    // updating readiness. Both original profiles use the same body.
+    constexpr unsigned char chamberCode[] = {0x56, 0x8b, 0xf1, 0x8b, 0x06, 0xff, 0x90, 0x38, 0x03, 0,
+                                             0,    0x85, 0xc0, 0x74, 0x0a, 0x8a, 0x4c, 0x24, 0x08, 0x88,
+                                             0x8e, 0xee, 0,    0,    0,    0x5e, 0xc2, 4,    0};
     unsigned char readyBefore = 0;
-    if (after.reserve < 0 || after.reserve > Physical::MaxReserve ||
+    if (after.reserve < 0 || after.reserve > Physical::MaxReserve || after.loaded < 0 ||
+        after.loaded > 2048 || (after.chamber && !after.loaded) ||
         ReloadSide(player, item) != static_cast<int>(hand) || !Read(item + 0x96, current) ||
         current != before.loaded || !Read(item + 0xEE, readyBefore) || readyBefore > 1 ||
         (readyBefore && current > 0) != before.chamber || !Read(item, gunTable) ||
-        !Read(gunTable + 0x33C, loadedSetter) || !CodeBytes(loadedSetter, 0, loadedCode))
+        !Read(gunTable + 0x33C, loadedSetter) || !CodeBytes(loadedSetter, 0, loadedCode) ||
+        !Read(gunTable + 0x334, chamberSetter) || chamberSetter != image + H2ExeProfile::Rva(0x76f80) ||
+        !CodeBytes(chamberSetter, 0, chamberCode))
         return false;
     if (!ReplaceReserve(player, item, before.reserve, after.reserve, createLooseReserve))
         return false;
     const auto setLoaded = reinterpret_cast<SetLoaded>(loadedSetter);
     auto* firearm = reinterpret_cast<void*>(item);
     setLoaded(firearm, after.loaded);
-    // ZItemWeapon::SetReady refuses to change +EE when the count is zero.
-    // Write that one verified readiness byte after updating the loaded count.
+    // SetBulletInChamber deliberately does nothing for an empty magazine.
+    // Clearing its readiness in that case is required by physical ejection.
     const auto ready = static_cast<unsigned char>(after.chamber);
-    if (Write(item + 0xEE, ready))
+    using SetChamber = void(__thiscall*)(void*, unsigned);
+    const auto setChamber = reinterpret_cast<SetChamber>(chamberSetter);
+    if (after.loaded)
+        setChamber(firearm, ready);
+    else
+        Write(item + 0xEE, ready);
+    unsigned char confirmedReady = 0;
+    int confirmedLoaded = 0;
+    if (Read(item + 0x96, confirmedLoaded) && confirmedLoaded == after.loaded &&
+        Read(item + 0xEE, confirmedReady) && confirmedReady == ready)
         return true;
     setLoaded(firearm, before.loaded);
+    if (before.loaded)
+        setChamber(firearm, readyBefore);
+    else
+        Write(item + 0xEE, readyBefore);
     ReplaceReserve(player, item, after.reserve, before.reserve);
     return false;
 }
@@ -1185,12 +1230,35 @@ bool PartName(const char* name, std::initializer_list<const char*> aliases) {
             return true;
     return false;
 }
-void ReadParts(PhysicalGun& gun, std::uintptr_t type) {
+bool ReadPartStamp(std::uintptr_t item, PartStamp& stamp) {
+    return Read(item + 8, stamp.root) && Read(item + 0x50, stamp.firstChild) &&
+           (!nativePartRefsVerified || Read(item + 0xdb, stamp.native));
+}
+bool ReadParts(PhysicalGun& gun, std::uintptr_t type) {
     const auto reader = [](auto at, auto& value) { return Read(at, value); };
     std::array<std::uintptr_t, 65> bases{};
     unsigned count = 0;
     if (!H2WeaponScaleOwner::Enumerate(image, gun.item, reader, bases, count))
-        return;
+        return false;
+    // A reference can survive a tree replacement. Only trust a resolved
+    // entity if its geometry belongs to this weapon's current tree.
+    const auto ownedPart = [&](std::uint32_t reference, const char* expected) {
+        const auto entity = ResolveRef(reference);
+        std::uintptr_t geometry = 0, name = 0, owner = 0;
+        std::uint32_t primitive = 0;
+        char text[32]{};
+        CameraPose local;
+        if (!entity || !Read(entity + 8, geometry) || !geometry ||
+            std::find(bases.begin() + 1, bases.begin() + count, geometry) == bases.begin() + count ||
+            !Read(geometry + 0x54, owner) || owner != entity || !Read(geometry + 0x68, primitive) ||
+            !primitive || !H2WeaponScaleOwner::Local(geometry, bases[0], reader, local) ||
+            !Read(entity + 4, name) || !Read(name, text) || !std::memchr(text, 0, sizeof text) ||
+            !PartName(text, {expected}))
+            return std::uintptr_t(0);
+        return entity;
+    };
+    const auto nativeClip = gun.feed == Feed::Magazine ? ownedPart(gun.parts.native.clip, "Clip") : 0;
+    const auto nativeSlide = ownedPart(gun.parts.native.slide, "Slide");
     unsigned actionRank = 0;
     for (unsigned i = 1; i < count; ++i) {
         std::uintptr_t entity = 0, nameAddress = 0;
@@ -1208,18 +1276,21 @@ void ReadParts(PhysicalGun& gun, std::uintptr_t type) {
         if ((gun.feed == Feed::Crossbow ? PartName(text, {"Bolt"})
                                         : PartName(text, {"Clip", "Magazine", "Mag", "AmmoClip"})) &&
             Read(bases[i] + 0x68, primitive) && primitive) {
+            if (nativeClip && entity != nativeClip) {
+                if (gun.barrett)
+                    gun.alternateMagazine = entity;
+                continue;
+            }
             if (!gun.magazine.entity &&
                 H2WeaponScaleOwner::Local(bases[i], bases[0], reader, gun.magazine.local)) {
                 gun.magazine.entity = entity;
                 gun.magazine.geometry = bases[i];
                 if (gun.feed == Feed::Magazine && !gun.breakAction) {
                     std::uintptr_t engine = 0, render = 0, resources = 0;
-                    std::uint32_t header = 0;
-                    std::array<Vec3, 2> bounds{};
+                    Vec3 bounds[2]{};
                     if (primitive >= 0x3c && Read(image + H2ExeProfile::Rva(0x2A8C64), engine) &&
-                        Read(engine + 0x18a0, render) && Read(render + 0x20, resources) && resources &&
-                        Read(resources + primitive + 0x18, header) && header == primitive - 0x3c &&
-                        Read(resources + header + 0x24, bounds) && Finite(bounds[0]) && Finite(bounds[1])) {
+                        Read(engine + 0x18a0, render) && Read(render + 0x20, resources) &&
+                        H2WeaponScaleOwner::MeshBounds(resources, primitive, reader, bounds)) {
                         const auto span = Subtract(bounds[0], bounds[1]);
                         const auto centre = Scale(Add(bounds[0], bounds[1]), .5f);
                         const float units = settings.unitsPerMetre;
@@ -1240,32 +1311,50 @@ void ReadParts(PhysicalGun& gun, std::uintptr_t type) {
             : PartName(text, {"Bolt", "Slide"})   ? 3u
             : PartName(text, {"Pump", "ForeEnd"}) ? 2u
                                                   : 0u;
-        if (rank > actionRank && H2WeaponScaleOwner::Local(bases[i], bases[0], reader, gun.action.local)) {
+        if ((rank > actionRank || (rank == actionRank && rank && entity == nativeSlide)) &&
+            H2WeaponScaleOwner::Local(bases[i], bases[0], reader, gun.action.local)) {
+            if (gun.barrett && rank == actionRank)
+                gun.alternateAction = gun.action.entity;
             gun.action.entity = entity;
             gun.action.geometry = bases[i];
             actionRank = rank;
         } else if (gun.barrett && rank == actionRank && rank)
             gun.alternateAction = entity;
     }
-    if (!(gun.r93 || gun.feed != Feed::Magazine) || !type || type == gun.item ||
+    const bool pistolSlide = gun.pistol && !gun.breakAction && gun.action.geometry;
+    std::uint32_t slideMesh = 0;
+    if (pistolSlide)
+        Read(gun.action.geometry + 0x68, slideMesh);
+    if (!(gun.r93 || gun.feed != Feed::Magazine || pistolSlide) || !type || type == gun.item ||
         !H2WeaponScaleOwner::Enumerate(image, type, reader, bases, count))
-        return;
+        return true;
     for (unsigned i = 1; i < count; ++i) {
         std::uintptr_t entity = 0, nameAddress = 0;
         std::uint32_t primitive = 0;
         char name[32]{};
         if (!Read(bases[i] + 0x54, entity) || !Read(entity + 4, nameAddress) || !Read(nameAddress, name) ||
-            !std::memchr(name, 0, sizeof name) || !Read(bases[i] + 0x68, primitive) || !primitive)
+            !std::memchr(name, 0, sizeof name))
             continue;
+        // The live slide can be held open by the native empty-magazine
+        // animation. Obtain its neutral transform from the authored model.
+        if (pistolSlide && slideMesh && PartName(name, {"Slide"}) && Read(bases[i] + 0x68, primitive) &&
+            primitive == slideMesh) {
+            CameraPose neutral;
+            if (H2WeaponScaleOwner::Local(bases[i], bases[0], reader, neutral)) {
+                gun.action.local = neutral;
+                gun.actionNeutralVerified = true;
+            }
+        }
         if (!gun.ejection.entity && PartName(name, {"PosBox_CartridgeEject"}) &&
             H2WeaponScaleOwner::Local(bases[i], bases[0], reader, gun.ejection.local))
             gun.ejection.entity = entity;
-        if (PartName(name, {"Bolt"})) {
+        if (PartName(name, {"Bolt"}) && Read(bases[i] + 0x68, primitive) && primitive) {
             auto* part = gun.r93 ? &gun.action : gun.feed == Feed::Crossbow ? &gun.magazine : nullptr;
             if (part && !part->geometry && H2WeaponScaleOwner::Local(bases[i], bases[0], reader, part->local))
                 part->geometry = bases[i];
         }
     }
+    return true;
 }
 // Some pistols (notably the Beretta) have a single rigid grip with no
 // detachable Clip. Borrow only a game mesh, never another gun's entity.
@@ -1293,55 +1382,98 @@ void PistolSpare(PhysicalGun& gun) {
         gun.magazine.local = ChildPose(target, RelativePose(source, donor.magazine.local));
     }
 }
-// The engine can rebuild the attachment tree while keeping the same weapon.
-// Rebind on the eject edge, never in the per-eye draw loop. Keep the grip,
-// charging handle and live ammunition state independent of the clip mesh.
-void RefreshMagazine(PhysicalGun& gun) {
-    if (gun.breakAction || gun.feed != Feed::Magazine)
-        return;
+// Rebind all attachments when the engine replaces a tree or an item is
+// re-equipped. Keep physical ammunition, grips and chamber state intact.
+void RefreshMagazine(PhysicalGun& gun, std::uintptr_t type = 0) {
+    if (!type && gun.typeReference)
+        type = ResolveRef(gun.typeReference);
     PhysicalGun current;
     current.item = gun.item;
     current.barrett = gun.barrett;
     current.pistol = gun.pistol;
+    current.breakAction = gun.breakAction;
+    current.revolver = gun.revolver;
+    current.r93 = gun.r93;
+    current.feed = gun.feed;
     current.model = gun.model;
     current.measured = gun.measured;
-    ReadParts(current, 0);
-    PistolSpare(current);
+    current.partsBound = ReadPartStamp(gun.item, current.parts) && ReadParts(current, type);
+    if (current.partsBound)
+        PistolSpare(current);
+    // When a pistol is refreshed during its native slide-lock animation,
+    // retain the already measured rest pose if the authored part is absent.
+    if (gun.pistol && !gun.breakAction && current.action.geometry && !current.actionNeutralVerified &&
+        current.action.geometry == gun.action.geometry) {
+        current.action.local = gun.action.local;
+        current.actionNeutralVerified = gun.actionNeutralVerified;
+    }
+    gun.actionNeutralVerified = current.actionNeutralVerified;
+    gun.parts = current.parts;
+    gun.partsBound = current.partsBound;
     gun.magazine = current.magazine;
+    gun.action = current.action;
+    gun.hinge = current.hinge;
+    gun.ejection = current.ejection;
     gun.magazineCentre = current.magazineCentre;
     gun.alternateMagazine = current.alternateMagazine;
+    gun.alternateAction = current.alternateAction;
 }
-PhysicalGun* Gun(std::uintptr_t item, std::uint32_t reference) {
+PhysicalGun* Gun(std::uintptr_t item, std::uint32_t reference, bool reequipped = false) {
     auto found = std::find_if(physical.guns.begin(), physical.guns.end(), [&](const auto& gun) {
         return gun.item == item && gun.reference == reference;
     });
-    if (found != physical.guns.end())
-        return &*found;
-    found =
-        std::find_if(physical.guns.begin(), physical.guns.end(), [](const auto& gun) { return !gun.item; });
-    if (found == physical.guns.end())
-        return nullptr;
-    found->item = item;
-    found->reference = reference;
     std::uint32_t typeReference = 0;
-    std::uintptr_t type = 0;
-    if (DiagnosticType(item, typeReference, type, found->typeName)) {
-        found->pistol = !std::strncmp(found->typeName, "Gun", 3);
-        found->revolver = H2BreakAction::Revolver(found->typeName);
-        found->breakAction = found->revolver || H2BreakAction::Weapon(found->typeName);
-        found->breech.capacity = found->revolver ? 6u : 2u;
-        found->r93 = PartName(found->typeName, {"RifleSniperR93"});
-        found->barrett = PartName(found->typeName, {"RifleSniperBarrettM95"});
-        if (PartName(found->typeName, {"RifleFranchiSpas12"}))
-            found->feed = Feed::Tube;
-        if (PartName(found->typeName, {"RifleM60"}))
-            found->feed = Feed::Belt;
-        if (PartName(found->typeName, {"RifleSniperCrossbow"}))
-            found->feed = Feed::Crossbow;
+    if (!Read(item + 0x60, typeReference) || !typeReference)
+        return nullptr;
+    if (found != physical.guns.end() && found->typeReference == typeReference) {
+        PartStamp stamp;
+        if (reequipped || !found->partsBound || !ReadPartStamp(item, stamp) || !(stamp == found->parts))
+            RefreshMagazine(*found);
+        return &*found;
     }
-    ReadParts(*found, type);
+
+    // Resolve a real template before caching the model. During a native scene
+    // or inventory transition the reference can be temporarily unavailable.
+    PhysicalGun next;
+    std::uintptr_t type = 0;
+    if (!DiagnosticType(item, next.typeReference, type, next.typeName) || !next.typeName[0])
+        return nullptr;
+    if (found == physical.guns.end()) {
+        found = std::find_if(physical.guns.begin(), physical.guns.end(),
+                             [](const auto& gun) { return !gun.item; });
+        if (found == physical.guns.end()) {
+            // Mission scripts may destroy items without restarting the scene.
+            // Reclaim only resolved-dead items, retaining live detached guns.
+            found = std::find_if(physical.guns.begin(), physical.guns.end(), [](const auto& gun) {
+                return &gun != physical.held[0] && &gun != physical.held[1] &&
+                       ResolveRef(gun.reference) != gun.item;
+            });
+        }
+        if (found == physical.guns.end())
+            return nullptr;
+    }
+    for (unsigned side = 0; side < 2; ++side)
+        if (physical.held[side] == &*found) {
+            physical.held[side] = nullptr;
+            physical.ejectAt[side] = 0;
+        }
+    next.item = item;
+    next.reference = reference;
+    *found = next;
+    found->pistol = !std::strncmp(found->typeName, "Gun", 3);
+    found->revolver = H2BreakAction::Revolver(found->typeName);
+    found->breakAction = found->revolver || H2BreakAction::Weapon(found->typeName);
+    found->breech.capacity = found->revolver ? 6u : 2u;
+    found->r93 = PartName(found->typeName, {"RifleSniperR93"});
+    found->barrett = PartName(found->typeName, {"RifleSniperBarrettM95"});
+    if (PartName(found->typeName, {"RifleFranchiSpas12"}))
+        found->feed = Feed::Tube;
+    if (PartName(found->typeName, {"RifleM60"}))
+        found->feed = Feed::Belt;
+    if (PartName(found->typeName, {"RifleSniperCrossbow"}))
+        found->feed = Feed::Crossbow;
     found->measured = NativeWeaponScale::GripModel(item, settings.unitsPerMetre, found->model);
-    PistolSpare(*found);
+    RefreshMagazine(*found, type);
     return &*found;
 }
 struct ReloadAnchors {
@@ -1757,8 +1889,12 @@ unsigned UpdatePhysicalReload(std::uintptr_t player, const Hands::TrackingFrame&
         if (!H2HandLayout::ReadHand(image, player, side, reader, hands[side]))
             return ResumeGrip(player, now);
         const auto item = hands[side].active ? ResolveRef(hands[side].reference) : 0;
-        if (item && ReloadSide(player, item) == static_cast<int>(side))
-            equipped[side] = Gun(item, hands[side].reference);
+        if (item && ReloadSide(player, item) == static_cast<int>(side)) {
+            const auto* previous = physical.held[side];
+            const bool reequipped =
+                !previous || previous->item != item || previous->reference != hands[side].reference;
+            equipped[side] = Gun(item, hands[side].reference, reequipped);
+        }
         if (physical.held[side] != equipped[side]) {
             if (physical.held[side]) {
                 physical.held[side]->state.CancelGrip();
@@ -1916,6 +2052,10 @@ unsigned UpdatePhysicalReload(std::uintptr_t player, const Hands::TrackingFrame&
             if (gun->previousLoaded > 0 && loaded == 0 && !gun->state.Detached())
                 gun->slideControlled = gun->slideLocked = true;
             gun->previousLoaded = loaded;
+        }
+        if (gun->pistol && gun->slideLocked && !gun->state.Detached() && NativeRoundReady(gun->item)) {
+            gun->slideLocked = false;
+            gun->state.Racked();
         }
         unsigned char ready = 1;
         const bool needsAction =
@@ -2362,6 +2502,11 @@ void MissionRestarted() {
     // Do not call Stop on an object from the previous mission. Its address
     // may now belong to an unrelated object, even for an identical loadout.
     PublishPhysical({});
+    AcquireSRWLockExclusive(&lock);
+    aim = {};
+    geometrySnapshot[0] = geometrySnapshot[1] = {};
+    geometryPlayer = geometryTick = 0;
+    ReleaseSRWLockExclusive(&lock);
     physical = {};
     reloadButton = leftReloadButton = {};
     pendingLeft.Reset();

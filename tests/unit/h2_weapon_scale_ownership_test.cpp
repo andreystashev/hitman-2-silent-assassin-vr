@@ -3,7 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
-#include <vector>
+#include <type_traits>
 using namespace NativeCameraMath;
 namespace {
 unsigned checks = 0;
@@ -15,18 +15,41 @@ void Check(bool okay, const char* why) {
     }
 }
 struct Memory {
-    std::map<std::uintptr_t, std::vector<unsigned char>> data;
+    std::map<std::uintptr_t, unsigned char> data;
     template <class T> void Put(std::uintptr_t address, const T& value) {
-        std::vector<unsigned char> b(sizeof value);
-        std::memcpy(b.data(), &value, sizeof value);
-        data[address] = b;
+        const auto* bytes = reinterpret_cast<const unsigned char*>(&value);
+        for (std::size_t i = 0; i < sizeof value; ++i)
+            data[address + i] = bytes[i];
     }
     template <class T> bool Read(std::uintptr_t address, T& value) const {
-        const auto it = data.find(address);
-        if (it == data.end() || it->second.size() != sizeof value)
-            return false;
-        std::memcpy(&value, it->second.data(), sizeof value);
+        T result{};
+        auto* bytes = reinterpret_cast<unsigned char*>(&result);
+        for (std::size_t i = 0; i < sizeof value; ++i) {
+            const auto found = data.find(address + i);
+            if (found == data.end())
+                return false;
+            bytes[i] = found->second;
+        }
+        std::memcpy(&value, &result, sizeof value);
         return true;
+    }
+};
+struct CountingReader {
+    const Memory* memory;
+    unsigned* calls;
+    bool rejectBlocks;
+    template <class T> bool operator()(std::uintptr_t p, T& value) const {
+        ++*calls;
+        if constexpr (std::is_same_v<T, H2GeometryLayout::TransformNode> ||
+                      std::is_same_v<T, H2GeometryLayout::ChildLinks> ||
+                      std::is_same_v<T, H2GeometryLayout::ObjectHeader> ||
+                      std::is_same_v<T, H2WeaponScaleOwner::MeshBoundsBlock>) {
+            if (rejectBlocks) {
+                std::memset(&value, 0, sizeof value);
+                return false;
+            }
+        }
+        return memory->Read(p, value);
     }
 };
 bool Near(float a, float b) {
@@ -122,5 +145,54 @@ int main() {
     const auto after = Add(scaled.position, H2WeaponScaleMath::Transform(scaled.basis, pivot));
     Check(Near(before.x, after.x) && Near(before.y, after.y) && Near(before.z, after.z),
           "scaled child keeps common item marker fixed");
+    // Contiguous headers from real geometry should preserve the exact
+    // candidate order and model bounds even after a short read.
+    m.Put(item, H2GeometryLayout::ObjectHeader{static_cast<std::uint32_t>(itemTable), 0,
+                                               static_cast<std::uint32_t>(root), 0});
+    m.Put(childEntity, H2GeometryLayout::ObjectHeader{static_cast<std::uint32_t>(childTable), 0,
+                                                      static_cast<std::uint32_t>(child), 0});
+    m.Put(child + 0x54, H2GeometryLayout::ChildLinks{static_cast<std::uint32_t>(childEntity), {0, 0}, 0});
+    m.Put(child, H2GeometryLayout::TransformNode{childLocal, {}, static_cast<std::uint32_t>(root)});
+    constexpr std::uintptr_t resources = 0x90000;
+    constexpr std::uint32_t rootMesh = 0x100, childMesh = 0x200;
+    m.Put(root + 0x68, rootMesh);
+    m.Put(child + 0x68, childMesh);
+    m.Put(resources + rootMesh - 0x18,
+          H2WeaponScaleOwner::MeshBoundsBlock{{{2, 2, 2}, {-2, -2, -2}}, {}, rootMesh - 0x3c});
+    m.Put(resources + childMesh - 0x18,
+          H2WeaponScaleOwner::MeshBoundsBlock{{{3, 2, 1}, {-3, -2, -1}}, {}, childMesh - 0x3c});
+    unsigned calls = 0, scalarCalls = 0;
+    CountingReader batch{&m, &calls, false}, scalar{&m, &scalarCalls, true};
+    std::array<std::uintptr_t, 65> fallback{};
+    unsigned fallbackCount = 0;
+    Check(H2WeaponScaleOwner::Enumerate(image, item, batch, owned, count) &&
+              H2WeaponScaleOwner::Enumerate(image, item, scalar, fallback, fallbackCount) && count == 2 &&
+              owned == fallback && count == fallbackCount && calls < scalarCalls,
+          "complete group reads reduce transfers and preserve the exact ordered ownership set");
+    calls = scalarCalls = 0;
+    Check(H2WeaponScaleOwner::Contains(image, item, child, batch) &&
+              H2WeaponScaleOwner::Contains(image, item, child, scalar) && calls < scalarCalls,
+          "both readers check the live child backlink");
+    Vec3 low, high, scalarLow, scalarHigh;
+    calls = scalarCalls = 0;
+    Check(
+        H2WeaponScaleOwner::ModelBounds(owned, count, resources, 100.f, batch, low, high) &&
+            H2WeaponScaleOwner::ModelBounds(owned, count, resources, 100.f, scalar, scalarLow, scalarHigh) &&
+            Near(low.x, -2) && Near(high.x, 7) && !std::memcmp(&low, &scalarLow, sizeof low) &&
+            !std::memcmp(&high, &scalarHigh, sizeof high) && calls < scalarCalls,
+        "contiguous mesh and transform reads preserve the original eight-corner bounds");
+    m.Put(resources + childMesh + 0x18, std::uint32_t(0));
+    Check(H2WeaponScaleOwner::ModelBounds(owned, count, resources, 100.f, batch, low, high) &&
+              Near(high.x, 2),
+          "incorrect native mesh back-reference excludes the foreign bounds");
+    m.Put(resources + childMesh + 0x18, childMesh - 0x3c);
+    ptr(childEntity + 8, other);
+    Check(!H2WeaponScaleOwner::Enumerate(image, item, batch, owned, count) && count == 0 &&
+              !H2WeaponScaleOwner::Contains(image, item, child, batch),
+          "bulk reads reject a foreign live geometry backlink");
+    ptr(childEntity + 8, child);
+    ptr(child + 0x60, child);
+    Check(!H2WeaponScaleOwner::Enumerate(image, item, batch, owned, count) && count == 0,
+          "bulk graph traversal still rejects cycles without publishing the previous set");
     std::printf("H2 weapon scale ownership: %u checks passed.\n", checks);
 }

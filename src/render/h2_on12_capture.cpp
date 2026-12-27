@@ -61,6 +61,10 @@ void Reset() {
 Result Try(IUnknown* source, unsigned eye, VRIPC::EyeMetadata& metadata) {
     if (!enabled || !source || eye > 1)
         return Result::Fallback;
+    if (H2On12::PanelKind(metadata.poseValid) &&
+        (eye != 0 || !producer.shared || !H2On12::Atomic(producer.shared->consumerPid) ||
+         H2On12::Atomic(producer.shared->consumerPanelPid) != H2On12::Atomic(producer.shared->consumerPid)))
+        return Result::Fallback;
     AcquireSRWLockExclusive(&gate);
     const auto run = [&]() {
         if (knownSource != source) {

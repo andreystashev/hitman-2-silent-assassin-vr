@@ -15,7 +15,7 @@ A store/version label alone is insufficient. Modified executables, alternative r
 
 1. Install the original PC game and run it once. Close it before installing the mod.
 2. Connect a PC VR headset and start the appropriate runtime. Use Windows 10 or 11.
-3. Run `Hitman2VR-Alpha3-Setup.exe`. Check the detected executable or browse to `hitman2.exe`. Install the mod in a separate writable folder.
+3. Run `Hitman2VR-Alpha4-Setup.exe`. Check the detected executable or browse to `hitman2.exe`. Install the mod in a separate writable folder.
 4. Open **Hitman 2 VR Settings**. Choose your connection and **Save & play**. The Play shortcut uses your saved configuration.
 
 | Connection | Use with |

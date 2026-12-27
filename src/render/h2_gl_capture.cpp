@@ -46,7 +46,7 @@ bool Prepare(OpenGLCapture::View& view) {
     auto context = NativeCamera::InputContext();
     if (context == VRIPC::kInputUnknown)
         context = VRIPC::kInputMenu;
-    const bool optic = context == VRIPC::kInputOptic || context == VRIPC::kInputBinocular;
+    const bool optic = VRIPC::OpticalContext(context);
     const auto tick = GetTickCount();
     view.rasterOnly = context == VRIPC::kInputSuspended;
     const bool carousel = context == VRIPC::kInputInventory && NativeInventory::Active();

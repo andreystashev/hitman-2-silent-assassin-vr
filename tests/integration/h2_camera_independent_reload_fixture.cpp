@@ -42,6 +42,10 @@ void Reload(unsigned side, bool dual = false) {
 void CheckNative(unsigned mode, unsigned action, const char* text) {
     Check(CameraAction(actor, mode, action) == action, text);
 }
+DWORD WINAPI PublishCameraFrame(void* value) {
+    Save(*static_cast<NativeCamera::Frame*>(value));
+    return 0;
+}
 } // namespace Fixture
 namespace NativeGrip {
 bool IsFirearmOwned(std::uintptr_t player, unsigned side) {
@@ -123,6 +127,9 @@ bool ActionsExpanded() {
 namespace NativeWorldItems {
 void MissionRestarted(std::uintptr_t) {
 }
+std::uint32_t MissionGeneration() {
+    return 0;
+}
 unsigned BodyGripMask() {
     return 0;
 }
@@ -182,6 +189,28 @@ extern "C" MH_STATUS WINAPI MH_RemoveHook(LPVOID) {
     return MH_ERROR_UNSUPPORTED_FUNCTION;
 }
 int main() {
+    {
+        NativeCamera::Frame sample;
+        sample.pair = 123;
+        sample.cameraApplied = true;
+        sample.eyePose.position = {1, 2, 3};
+        Save(sample);
+        Fixture::Check(NativeCamera::CurrentFrame().pair == 123 && NativeCamera::CurrentFrame().eye == 0,
+                       "repeated geometry readers share the published left-eye frame");
+        sample.eye = 1;
+        sample.eyePose.position.x = 4;
+        sample.projectionApplied = true;
+        const auto publisher = CreateThread(nullptr, 0, &Fixture::PublishCameraFrame, &sample, 0, nullptr);
+        Fixture::Check(publisher && WaitForSingleObject(publisher, 5000) == WAIT_OBJECT_0,
+                       "another thread publishes the updated eye and projection");
+        CloseHandle(publisher);
+        const auto updated = NativeCamera::CurrentFrame();
+        Fixture::Check(updated.eye == 1 && updated.projectionApplied && updated.eyePose.position.x == 4,
+                       "a published revision invalidates a cached snapshot across threads");
+        Save({});
+        Fixture::Check(!NativeCamera::CurrentFrame().cameraApplied && NativeCamera::CurrentFrame().pair == 0,
+                       "reset clears the cached camera frame before the next scene");
+    }
     using namespace Fixture;
     image = 0x400000;
     std::array<unsigned char, 0x1500> playerBytes{};
@@ -282,6 +311,12 @@ int main() {
         Hand(0, 100);
         Put(controller, std::uintptr_t(0));
         CheckNative(1, 1, "an absent active reload cannot override the action camera");
+        Put(actor + 0x440, 1u);
+        Put(actor + 0x11d3, std::uint8_t(1));
+        Check(CameraAction(actor, 1, 1) == 0,
+              "ordinary movement with a verified empty action queue keeps tracked hands");
+        Put(actor + 0x440, 0u);
+        Put(actor + 0x11d3, std::uint8_t(0));
         Reload(side);
         Put(operation, std::uint32_t(image + 0x24b434));
         CheckNative(1, 1, "an unfamiliar operation vtable cannot override the action camera");

@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "h2_skeleton_reader.hpp"
 #include "shared/h2_exe_profile.hpp"
 #include <d3d8.h>
 #include <GL/gl.h>
@@ -487,9 +488,8 @@ extern "C" void __cdecl H2SkinObserve(const std::uint32_t* saved) {
     if (!playerModel || !Read(cache + 0x18, bones) || !bones)
         return;
     H2Skeleton::Metadata metadata;
-    if (!H2Skeleton::Load(
-            image, player, [](auto at, auto& v) { return Read(at, v); }, metadata) ||
-        metadata.base != owner || metadata.primitive != primitive || metadata.count != count)
+    if (!H2Skeleton::Load(image, player, H2Skeleton::ProcessReader{}, metadata) || metadata.base != owner ||
+        metadata.primitive != primitive || metadata.count != count)
         return;
     if (!++recordSerial)
         ++recordSerial;
@@ -524,9 +524,8 @@ extern "C" void __cdecl H2GLSkinObserve(const std::uint32_t* saved) {
         !Read(draw + 0x50, data) || !data || !Read(draw + 0x40, primitiveOffset))
         return;
     H2Skeleton::Metadata metadata;
-    if (!H2Skeleton::Load(
-            image, player, [](auto at, auto& value) { return Read(at, value); }, metadata) ||
-        metadata.base != owner || metadata.primitive - metadata.resources != primitiveOffset)
+    if (!H2Skeleton::Load(image, player, H2Skeleton::ProcessReader{}, metadata) || metadata.base != owner ||
+        metadata.primitive - metadata.resources != primitiveOffset)
         return;
     ++observed;
     glRecord = {player, cache, bones, data, draw, scene, GetTickCount(), metadata};

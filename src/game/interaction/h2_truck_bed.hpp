@@ -1,24 +1,10 @@
 #pragma once
 #include "h2_item_motion.hpp"
-#include <string_view>
 
 namespace H2TruckBed {
 using namespace NativeCameraMath;
 using H2ItemMotion::PickupLocal;
 using H2ItemMotion::PickupWorld;
-
-// Also constrain the game's cached bindings. They include keyboard input
-// and can outlive a packet from the VR host. Leave a crouched exit while parked.
-enum class Override { Stock, Hold, Release };
-inline Override PassengerButton(std::string_view name, bool locked) {
-    if (name == "Crouch")
-        return Override::Hold;
-    if (name == "Run" || name == "RunToggle" || name == "Sneak")
-        return Override::Release;
-    if (locked && (name == "MoveUp" || name == "MoveDown" || name == "MoveLeft" || name == "MoveRight"))
-        return Override::Release;
-    return Override::Stock;
-}
 
 // CheckInsideBox has vertical Y in the military truck, vertical Z in
 // the covered trucks. Normalize it once to floor-relative coordinates.
@@ -32,18 +18,29 @@ struct Bed {
     bool Passenger(Vec3 feet) const {
         const auto p = Local(feet);
         // The ride controller raises the actor origin by about 48 cm on
-        // attachment. Bound both origins to the lower half of the cargo box.
-        return Contains(p, 3.f) && p.y >= -24.f && p.y <= std::min(half.y, 86.f);
+        // attachment. Include a raised or standing origin within the bed,
+        // while excluding the roof and the surrounding ground.
+        return Contains(p, 3.f) && p.y >= -24.f && p.y <= std::min(half.y * 2.f - 24.f, 150.f);
     }
 };
 inline bool FromBox(CameraPose box, Vec3 extents, Bed& bed) {
     if (!ValidatePose(box, .06f) || !Finite(extents))
         return false;
-    if (box.basis.forward.y > .75f) {
-        const auto up = box.basis.forward;
-        box.basis.forward = Scale(box.basis.up, -1.f);
+    if (std::fabs(box.basis.forward.y) > .75f) {
+        const float sign = box.basis.forward.y > 0 ? 1.f : -1.f;
+        const auto up = Scale(box.basis.forward, sign);
+        box.basis.forward = Scale(box.basis.up, -sign);
         box.basis.up = up;
         std::swap(extents.y, extents.z);
+    } else if (std::fabs(box.basis.right.y) > .75f) {
+        const float sign = box.basis.right.y > 0 ? 1.f : -1.f;
+        const auto up = Scale(box.basis.right, sign);
+        box.basis.right = Scale(box.basis.up, -sign);
+        box.basis.up = up;
+        std::swap(extents.x, extents.y);
+    } else if (box.basis.up.y < -.75f) {
+        box.basis.up = Scale(box.basis.up, -1.f);
+        box.basis.forward = Scale(box.basis.forward, -1.f);
     }
     if (box.basis.up.y < .75f || extents.x < 65 || extents.x > 180 || extents.y < 65 || extents.y > 200 ||
         extents.z < 120 || extents.z > 400)
@@ -51,6 +48,30 @@ inline bool FromBox(CameraPose box, Vec3 extents, Bed& bed) {
     box.position = Subtract(box.position, Scale(box.basis.up, extents.y));
     bed = {box, extents};
     return true;
+}
+// The military truck in Tubeway Torpedo has this authored cargo volume.
+// The same model in St Petersburg Stakeout carries only road position boxes.
+inline bool MilitaryVolume(Vec3 model, CameraPose& local, Vec3& half) {
+    if (!Finite(model) || model.x < 120.f || model.x > 140.f || model.y < 185.f || model.y > 210.f ||
+        model.z < 380.f || model.z > 420.f)
+        return false;
+    local = {{{0, 0, -1}, {0, 1, 0}, {-1, 0, 0}}, {.76f, 101.15f, -146.87f}};
+    half = {120.f, 100.f, 190.f};
+    return true;
+}
+// Hidden Valley's covered truck has a vertically rotated authored box.
+inline bool CoveredVolume(Vec3 model, CameraPose& local, Vec3& half) {
+    if (!Finite(model) || model.x < 130.f || model.x > 150.f || model.y < 160.f || model.y > 195.f ||
+        model.z < 410.f || model.z > 550.f)
+        return false;
+    local = {{{0, 1, 0}, {0, 0, -1}, {1, 0, 0}}, {.58f, 118.34f, -115.02f}};
+    half = {120.f, 300.f, 120.f};
+    return true;
+}
+inline CameraPose VolumeWorld(const CameraPose& vehicle, const CameraPose& local) {
+    const auto axis = [&](Vec3 v) { return PickupWorld({vehicle.basis, {}}, v); };
+    return {{axis(local.basis.forward), axis(local.basis.up), axis(local.basis.right)},
+            PickupWorld(vehicle, local.position)};
 }
 struct Drop {
     Vec3 start{}, end{}, pivot{};

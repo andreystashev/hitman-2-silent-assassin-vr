@@ -20,9 +20,14 @@ constexpr std::uint32_t kVersion = 8;
 // Scene frames carry a tracked stereo view (game renders alternating eyes);
 // kUiFrame stays the monoscopic flat-panel fallback (StereoMode=0).
 constexpr std::uint32_t kSceneFrame = 1, kUiFrame = 2, kScopeFrame = 3, kContextFrame = 4;
+// GPU-only stock-menu frame; a panel-capable consumer applies the authored crop.
+constexpr std::uint32_t kGpuStockMenuFrame = 5;
 constexpr LONG kInputUnknown = 0, kInputMenu = 1, kInputGame = 2, kInputSuspended = 3, kInputInventory = 4,
                kInputMap = 5;
-constexpr LONG kInputCinematic = 6, kInputOptic = 7, kInputBinocular = 8;
+constexpr LONG kInputCinematic = 6, kInputOptic = 7, kInputBinocular = 8, kInputKeyhole = 9;
+constexpr bool OpticalContext(LONG context) {
+    return context == kInputOptic || context == kInputBinocular || context == kInputKeyhole;
+}
 constexpr std::uint32_t kMaxWidth = 8192, kMaxHeight = 8192;
 constexpr std::size_t kMaxImageBytes = std::size_t(kMaxWidth) * kMaxHeight * 4;
 

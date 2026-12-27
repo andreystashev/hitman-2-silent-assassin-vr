@@ -1,6 +1,6 @@
 # Hitman 2: Silent Assassin VR
 
-**[Download Alpha 3 for Windows](https://github.com/andreystashev/hitman-2-silent-assassin-vr/releases/download/alpha-3/Hitman2VR-Alpha3-Setup.exe)** · [Release notes](RELEASE-NOTES.md) · [Source ZIP](https://github.com/andreystashev/hitman-2-silent-assassin-vr/releases/download/alpha-3/Hitman2VR-Alpha3-Source.zip) · [All releases](https://github.com/andreystashev/hitman-2-silent-assassin-vr/releases)
+**[Download Alpha 4 for Windows](https://github.com/andreystashev/hitman-2-silent-assassin-vr/releases/download/alpha-4/Hitman2VR-Alpha4-Setup.exe)** · [Release notes](RELEASE-NOTES.md) · [Source ZIP](https://github.com/andreystashev/hitman-2-silent-assassin-vr/releases/download/alpha-4/Hitman2VR-Alpha4-Source.zip) · [All releases](https://github.com/andreystashev/hitman-2-silent-assassin-vr/releases)
 
 An unofficial PC VR mod for **Hitman 2: Silent Assassin (2002)**. Play the original campaign in stereo with head tracking, motion-controlled hands and the game's own missions, AI and save system. You need a supported Steam or GOG copy.
 
@@ -17,7 +17,7 @@ Support development on Boosty with a **[one-time donation](https://boosty.to/and
 ## Install and play
 
 1. Start the original game once, then close it. Connect your headset to the PC.
-2. Run `Hitman2VR-Alpha3-Setup.exe`. Check the detected `hitman2.exe` and install the mod in a separate folder.
+2. Run `Hitman2VR-Alpha4-Setup.exe`. Check the detected `hitman2.exe` and install the mod in a separate folder.
 3. Open **Hitman 2 VR Settings**, choose a connection and select **Save & play**. Start with **Original** as the renderer.
 
 Choose **Meta** for Quest Link, **VDXR** for Virtual Desktop, **SteamVR** for Steam Link or **OpenXR** for the active OpenXR runtime. **Auto** prefers an installed Meta runtime. Renderer choice is independent of the headset connection.

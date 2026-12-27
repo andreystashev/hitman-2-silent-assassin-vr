@@ -3,6 +3,7 @@
 #include "native_camera_math.hpp"
 #include <array>
 #include <cstdint>
+#include <cstddef>
 #include <cstring>
 
 // GOG H2: audited against 613880/618C80/618CC0 and the live player.
@@ -39,20 +40,35 @@ auto ReadDefinitions(Read& read, std::uintptr_t at, Definition* definitions, uns
 template <class Read> bool ReadDefinitions(Read&, std::uintptr_t, Definition*, unsigned, long) {
     return false;
 }
+// The authored primitive stores all skeleton offsets in the same header.
+struct PrimitiveFields {
+    std::uint32_t count, unused1[2], standing, unused2, definitions, lookup;
+};
+static_assert(offsetof(PrimitiveFields, standing) == 0x0c && offsetof(PrimitiveFields, definitions) == 0x14 &&
+                  offsetof(PrimitiveFields, lookup) == 0x18 && sizeof(PrimitiveFields) == 0x1c,
+              "H2 skeletal primitive layout");
+template <class Read> bool ReadPrimitive(std::uintptr_t primitive, Read& read, PrimitiveFields& fields) {
+    if (read(primitive + 0x84, fields))
+        return true;
+    return read(primitive + 0x84, fields.count) && read(primitive + 0x90, fields.standing) &&
+           read(primitive + 0x98, fields.definitions) && read(primitive + 0x9c, fields.lookup);
+}
 template <class Read> bool LoadGeometry(std::uintptr_t image, std::uintptr_t base, Read read, Metadata& out) {
     Metadata m;
     std::uintptr_t system = 0, render = 0;
-    std::uint32_t handle = 0, offset = 0;
+    std::uint32_t handle = 0;
     m.base = base;
     if (!base || !read(image + H2ExeProfile::Rva(0x2A8C64), system) || !system ||
         !read(system + 0x18A0, render) || !render || !read(render + 0x20, m.resources) || !m.resources ||
         !read(m.base + 0x68, handle) || !handle)
         return false;
     m.primitive = m.resources + handle;
-    if (m.primitive < m.resources || !read(m.primitive + 0x84, m.count) || m.count < 2 ||
-        m.count > MaximumBones || !read(m.primitive + 0x98, offset) || !offset)
+    PrimitiveFields fields{};
+    if (m.primitive < m.resources || !ReadPrimitive(m.primitive, read, fields) || fields.count < 2 ||
+        fields.count > MaximumBones || !fields.definitions || !fields.lookup || !fields.standing)
         return false;
-    m.definitions = m.resources + offset;
+    m.count = fields.count;
+    m.definitions = m.resources + fields.definitions;
     const auto bytes = static_cast<std::uintptr_t>(m.count) * sizeof(Definition);
     if (m.definitions < m.resources || m.definitions > UINTPTR_MAX - (bytes - 1))
         return false;
@@ -63,12 +79,10 @@ template <class Read> bool LoadGeometry(std::uintptr_t image, std::uintptr_t bas
     for (unsigned i = 1; i < m.count; ++i)
         if (m.definition[i].parent >= i)
             return false;
-    if (!read(m.primitive + 0x9C, offset) || !offset)
+    m.lookup = m.resources + fields.lookup;
+    m.standing = m.resources + fields.standing;
+    if (m.lookup < m.resources || m.standing < m.resources)
         return false;
-    m.lookup = m.resources + offset;
-    if (!read(m.primitive + 0x90, offset) || !offset)
-        return false;
-    m.standing = m.resources + offset;
     out = m;
     return true;
 }

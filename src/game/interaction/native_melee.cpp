@@ -16,6 +16,14 @@
 #include <atomic>
 #include <cstdio>
 
+extern "C" {
+void* H2PointBlankOriginal = nullptr;
+void* H2PointBlankFirePath = nullptr;
+void* H2PointBlankPoseOriginal = nullptr;
+void* H2PointBlankPosePath = nullptr;
+bool __cdecl H2UsePointBlankFire(std::uintptr_t player, std::uintptr_t item);
+bool __cdecl H2UsePointBlankPose(std::uintptr_t player, std::uintptr_t item);
+}
 namespace {
 using namespace NativeCameraMath;
 using namespace H2MeleeMotion;
@@ -25,6 +33,7 @@ bool installed = false;
 NativeMelee::Log impactLog = nullptr;
 struct Engine {
     std::uintptr_t scene = 0, db = 0, world = 0, resources = 0;
+    std::uint32_t gameTick = 0;
 };
 struct Held {
     std::uintptr_t object = 0, base = 0;
@@ -51,6 +60,8 @@ std::uintptr_t trackedPlayer = 0, trackedScene = 0;
 std::uint32_t trackedRecenter = 0;
 std::atomic<unsigned long> swings[2]{}, contacts[2]{}, hits[2]{};
 std::atomic<unsigned long> suppressedAttacks{0};
+std::atomic<unsigned long> pointBlankRedirects{0};
+bool pointBlankInstalled = false;
 std::atomic<unsigned long> fistHits[2]{};
 std::atomic<unsigned long> fistKnockouts{0};
 std::atomic<unsigned long> throwKnockouts{0};
@@ -84,6 +95,9 @@ struct ImpactReaction {
     bool thrown = false, armed = false, playing = false, attempted = false;
     std::uintptr_t segment = 0, clip = 0;
     unsigned playbackId = 0, redirects = 0;
+    std::uint32_t gameTick = 0;
+    unsigned observedTicks = 0;
+    bool scriptRequested = false, scriptStarted = false;
 };
 // Native NPC actions and tracked contacts run on the gameplay thread.
 thread_local std::array<ImpactReaction, 8> impactReactions;
@@ -178,12 +192,12 @@ bool Scene(Engine& engine) {
     std::uintptr_t system = 0, renderer = 0, table = 0, method = 0, geometry = 0, locator = 0;
     std::uint32_t flags = 0;
     return Read(image + H2ExeProfile::Rva(0x2A8C64), system) && system &&
-           Read(system + 0x170c, engine.scene) && engine.scene && Read(system + 0x98, engine.db) &&
-           engine.db && Read(engine.db + 4, locator) && locator && Read(engine.db + 0xad8, engine.world) &&
-           Read(engine.world, table) && Read(table + 0x2c4, method) && method == traceAddress &&
-           Read(engine.world + 8, geometry) && Read(geometry + 0x3c, flags) && !(flags & 0x400u) &&
-           Read(system + 0x18a0, renderer) && renderer && Read(renderer + 0x20, engine.resources) &&
-           engine.resources;
+           Read(system + 0x38, engine.gameTick) && Read(system + 0x170c, engine.scene) && engine.scene &&
+           Read(system + 0x98, engine.db) && engine.db && Read(engine.db + 4, locator) && locator &&
+           Read(engine.db + 0xad8, engine.world) && Read(engine.world, table) &&
+           Read(table + 0x2c4, method) && method == traceAddress && Read(engine.world + 8, geometry) &&
+           Read(geometry + 0x3c, flags) && !(flags & 0x400u) && Read(system + 0x18a0, renderer) && renderer &&
+           Read(renderer + 0x20, engine.resources) && engine.resources;
 }
 Tool ItemTool(const Engine& engine, std::uintptr_t item) {
     std::uint32_t type = 0;
@@ -202,8 +216,8 @@ Held ToolInHand(const Engine& engine, std::uintptr_t player, const H2HandLayout:
         !geometry)
         return {};
     auto tool = ItemTool(engine, item);
-    if (tool == Tool::None && side >= 0 && NativeGrip::IsFirearmOwned(player, static_cast<unsigned>(side)))
-        tool = Tool::Firearm;
+    if (tool == Tool::None && side >= 0)
+        tool = NativeGrip::IsFirearmOwned(player, static_cast<unsigned>(side)) ? Tool::Firearm : Tool::Prop;
     return {item, geometry, hand.reference, tool};
 }
 bool __fastcall DispatchHook(void* actor, void*, void* item, void* state, void* equipped, void* type) {
@@ -246,6 +260,60 @@ bool InstallDispatch(std::uintptr_t entry) {
     originalDispatch = nullptr;
     return false;
 }
+// UseWeapon checks the nearby-enemy field and normally branches to
+// PunchAttack, returning before the normal firearm path. This seam is
+// after the native exclusions for special items, with ESI=hero, EBP=item.
+// Let a grip-controlled firearm reach the game's original aim/fire path.
+__attribute__((naked)) void PointBlankHook() {
+    __asm__ __volatile__("pushfl\n\tpushal\n\tpushl %ebp\n\tpushl %esi\n\t"
+                         "call _H2UsePointBlankFire\n\taddl $8,%esp\n\ttestb %al,%al\n\tjz 1f\n\t"
+                         "popal\n\tpopfl\n\txorl %eax,%eax\n\tjmp *_H2PointBlankFirePath\n\t"
+                         "1: popal\n\tpopfl\n\tjmp *_H2PointBlankOriginal\n\t");
+}
+// The companion native pose selector would otherwise choose melee stance
+// 4 for a firearm before UseWeapon runs. Its first stack argument is the
+// actual ZItemWeapon, 12 bytes above ESP at this seam (two saved registers).
+__attribute__((naked)) void PointBlankPoseHook() {
+    __asm__ __volatile__("pushfl\n\tpushal\n\tpushl 0x30(%esp)\n\tpushl %esi\n\t"
+                         "call _H2UsePointBlankPose\n\taddl $8,%esp\n\ttestb %al,%al\n\tjz 1f\n\t"
+                         "popal\n\tpopfl\n\txorl %eax,%eax\n\tjmp *_H2PointBlankPosePath\n\t"
+                         "1: popal\n\tpopfl\n\tjmp *_H2PointBlankPoseOriginal\n\t");
+}
+bool InstallPointBlank(std::uintptr_t entry, std::uintptr_t poseEntry, NativeMelee::Log log) {
+    // Verify the proximity call, the complete punch-only early return,
+    // and the first instruction of the original fire continuation.
+    constexpr unsigned char useWeapon[] = {0x8b, 0xce, 0xe8, 0xa0, 0,    0,    0,    0x84, 0xc0, 0x74,
+                                           0x11, 0x8b, 0xce, 0xe8, 0x15, 0xe3, 0xff, 0xff, 0x5f, 0x5e,
+                                           0x5d, 0x5b, 0x83, 0xc4, 0x0c, 0xc2, 4,    0,    0x8b, 0x17,
+                                           0x8b, 0xcf, 0xff, 0x92, 0x0c, 0x03, 0,    0};
+    constexpr unsigned char proximity[] = {0x8b, 0x81, 0x10, 0x11, 0, 0, 0x85, 0xc0, 0x0f, 0x95, 0xc0, 0xc3};
+    constexpr unsigned char pose[] = {0x8b, 0x86, 0x10, 0x11, 0,    0,    0x85, 0xc0, 0x74, 0x0e, 0x6a, 4,
+                                      0x8b, 0xce, 0xe8, 0xa2, 0xfe, 0xff, 0xff, 0x5f, 0x5e, 0xc2, 8,    0,
+                                      0x8b, 0x17, 0x8b, 0xcf, 0xff, 0x92, 0x10, 3,    0,    0};
+    if (!Match(entry, useWeapon) || !Match(entry + 0xa7, proximity) || !Match(poseEntry, pose))
+        return false;
+    auto* site = Object(entry);
+    auto* poseSite = Object(poseEntry);
+    H2PointBlankFirePath = Object(entry + 0x1c);
+    H2PointBlankPosePath = Object(poseEntry + 0x18);
+    if (MH_CreateHook(site, reinterpret_cast<void*>(&PointBlankHook), &H2PointBlankOriginal) != MH_OK)
+        return false;
+    if (MH_CreateHook(poseSite, reinterpret_cast<void*>(&PointBlankPoseHook), &H2PointBlankPoseOriginal) !=
+        MH_OK) {
+        MH_RemoveHook(site);
+        return false;
+    }
+    if (MH_EnableHook(site) == MH_OK && MH_EnableHook(poseSite) == MH_OK) {
+        pointBlankInstalled = true;
+        if (log)
+            log("H2 point-blank firearm shots retain the native fire and aim pose paths.");
+        return true;
+    }
+    MH_RemoveHook(poseSite);
+    MH_RemoveHook(site);
+    H2PointBlankOriginal = H2PointBlankPoseOriginal = nullptr;
+    return false;
+}
 using LookupClip = std::uintptr_t(__thiscall*)(void*, const char*);
 LookupClip AnimationLookup(std::uintptr_t table) {
     constexpr unsigned char prefix[] = {0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x5C, 0x85, 0xC0, 0x57, 0x75};
@@ -255,6 +323,8 @@ LookupClip AnimationLookup(std::uintptr_t table) {
 using ActivateSegment = std::uintptr_t(__thiscall*)(void*, std::uintptr_t, unsigned, float, float, float);
 ActivateSegment originalSegment = nullptr;
 std::uintptr_t actionReturn = 0, turnReturn = 0;
+using ExecuteActorAnimation = std::uint32_t(__fastcall*)(void*, const char*);
+ExecuteActorAnimation executeActorAnimation = nullptr;
 
 void ImpactEvent(const ImpactReaction& reaction, const char* event) {
     if (!impactLog)
@@ -272,6 +342,10 @@ void StartedStagger(ImpactReaction& reaction, const char* event) {
     ImpactEvent(reaction, event);
     reaction.playing = true;
     reaction.observed = 0;
+    reaction.observedTicks = 0;
+    std::uintptr_t system = 0;
+    if (Read(image + H2ExeProfile::Rva(0x2a8c64), system))
+        Read(system + 0x38, reaction.gameTick);
     ++knockoutAnimations;
     if (reaction.thrown)
         ++throwAnimations;
@@ -298,15 +372,35 @@ std::uintptr_t PlayStagger(ImpactReaction& reaction, std::uintptr_t table, const
     }
     return 0;
 }
+// The stock Msg_StartAnimation path is used by scripted melee reactions.
+// Request the same authored full-body hit on an armed actor so the native
+// action controller owns the reaction instead of only its animation segment.
+void RequestArmedStagger(ImpactReaction& reaction) {
+    if (!executeActorAnimation || !reaction.armed || reaction.scriptRequested)
+        return;
+    std::uintptr_t table = 0;
+    if (!Read(reaction.actor, table))
+        return;
+    const auto lookup = AnimationLookup(table);
+    if (!lookup)
+        return;
+    for (const auto* name : {"HitHeadFrontBig", "HitTorsoFrontBig"}) {
+        const auto clip = lookup(Object(reaction.actor), name);
+        unsigned mode = 0;
+        if (!clip || !Read(clip + 0x7c, mode) || !StaggerAction(1, mode, reaction.observed))
+            continue;
+        reaction.clip = clip;
+        reaction.scriptRequested = true;
+        executeActorAnimation(Object(reaction.actor), name);
+        ImpactEvent(reaction, "native-action-request");
+        return;
+    }
+}
 // The action dispatcher reads the segment ID immediately on return.
 // Animation slots are recycled, even during a single reaction. Only let
 // competing actions share the exact live full-body segment for this actor.
 bool StaggerLive(const ImpactReaction& reaction) {
-    unsigned state = 0, id = 0;
-    std::uintptr_t clip = 0;
-    const auto slot = reaction.segment;
-    return slot && Read(slot + 0x44, state) && state != 0xffffffffu && Read(slot + 0x48, id) &&
-           id == reaction.playbackId && Read(slot + 0x70, clip) && clip == reaction.clip;
+    return LiveStaggerRecord(reaction.segment, reaction.actor, reaction.clip, reaction.playbackId, reader);
 }
 std::uintptr_t __fastcall StaggerHook(void* self, void*, std::uintptr_t clip, unsigned flags, float start,
                                       float end, float speed) {
@@ -315,6 +409,24 @@ std::uintptr_t __fastcall StaggerHook(void* self, void*, std::uintptr_t clip, un
     // while this actor is waiting for the sleep message.
     const auto actor = reinterpret_cast<std::uintptr_t>(self);
     const auto caller = reinterpret_cast<std::uintptr_t>(__builtin_return_address(0));
+    // The native animation message can dispatch through a different call
+    // site. Observe its exact clip and retain the real playback handle.
+    if (clip)
+        for (auto& reaction : impactReactions) {
+            if (reaction.actor != actor || !reaction.reference || !reaction.scriptRequested ||
+                reaction.scriptStarted || reaction.clip != clip)
+                continue;
+            const auto playback = originalSegment(self, clip, flags, start, end, speed);
+            if (playback) {
+                reaction.segment = playback;
+                if (!Read(playback + 0x48, reaction.playbackId))
+                    reaction.segment = 0;
+                reaction.scriptStarted = true;
+                reaction.playing = false;
+                StartedStagger(reaction, "native-action");
+            }
+            return playback;
+        }
     if ((caller == actionReturn || caller == turnReturn) && clip && (flags == 1 || flags == 5)) {
         for (auto& reaction : impactReactions) {
             if (reaction.actor != actor || !reaction.reference)
@@ -487,7 +599,7 @@ bool Cast(const Engine& engine, Vec3 from, Vec3 to, Collision& collision) {
 Contact Touch(const Engine& engine, std::uintptr_t player, const Stroke& stroke, Tool tool,
               const NativeWorldItems::BodyContactPoints& heldBody) {
     Contact best;
-    const bool bare = Bare(tool);
+    const bool bare = HandContact(tool);
     const float radius = (bare                                      ? .085f
                           : tool == Tool::Firearm                   ? .072f
                           : tool == Tool::Axe || tool == Tool::Club ? .044f
@@ -652,12 +764,14 @@ bool StartImpactReaction(const Engine& engine, std::uintptr_t player, const Cont
     const bool armed = NativeWorldItems::NpcHasFirearm(contact.actor);
     *slot = {reference, contact.actor, engine.scene,      player, now,
              0,         contact.point, contact.direction, thrown, armed};
+    slot->gameTick = engine.gameTick;
     if (!SendImpactDamage(engine, player, contact, 2, 12.f, true)) {
         *slot = {};
         return false;
     }
     if (!slot->playing)
         ImpactEvent(*slot, "pending");
+    RequestArmedStagger(*slot);
     return true;
 }
 void FinishImpactReactions(const Engine& engine, std::uintptr_t player, DWORD now) {
@@ -680,8 +794,9 @@ void FinishImpactReactions(const Engine& engine, std::uintptr_t player, DWORD no
             continue;
         }
         const bool gameplay = NativeCamera::InputContext() == VRIPC::kInputGame;
-        if (gameplay)
-            reaction.observed += std::min<DWORD>(now - reaction.updated, 50);
+        AdvanceStaggerClock(reaction.gameTick, engine.gameTick, gameplay, reaction.observedTicks);
+        reaction.gameTick = engine.gameTick;
+        reaction.observed = StaggerMilliseconds(reaction.observedTicks);
         reaction.updated = now;
         if (!gameplay)
             continue;
@@ -857,7 +972,7 @@ bool Deliver(const Engine& engine, std::uintptr_t player, Held item, const Conta
     } else if (item.tool == Tool::Palm) {
         if (!npc || !PlayImpactClip(contact))
             return false;
-    } else if (item.tool == Tool::Firearm || item.tool == Tool::Fist) {
+    } else if (item.tool == Tool::Firearm || item.tool == Tool::Fist || item.tool == Tool::Prop) {
         if (!StartImpactReaction(engine, player, contact, victim, GetTickCount(), false))
             return false;
     } else
@@ -883,7 +998,44 @@ Sample HandSample(Edge blade, const CameraPose& mounted, const CameraPose& wrist
 }
 } // namespace
 
+static bool TrackedPointBlankFirearm(std::uintptr_t player, std::uintptr_t item) {
+    std::uintptr_t table = 0;
+    unsigned nearby = 0;
+    if (!installed || !item || !VRBridge::Ready() || !Read(player + 0x1110, nearby) || !nearby ||
+        !Read(player, table) || table != image + H2ExeProfile::Rva(0x258b60))
+        return false;
+    const auto context = NativeCamera::InputContext();
+    if (context != VRIPC::kInputGame && context != VRIPC::kInputOptic)
+        return false;
+    Engine engine;
+    if (!Scene(engine))
+        return false;
+    const auto side = H2HandLayout::OwnedHand(image, player, item, reader,
+                                              [&](auto reference) { return Entity(engine, reference); });
+    return side >= 0 && NativeGrip::IsFirearmOwned(player, static_cast<unsigned>(side));
+}
+extern "C" __attribute__((used, force_align_arg_pointer)) bool __cdecl
+H2UsePointBlankFire(std::uintptr_t player, std::uintptr_t item) {
+    if (!TrackedPointBlankFirearm(player, item))
+        return false;
+    ++pointBlankRedirects;
+    return true;
+}
+extern "C" __attribute__((used, force_align_arg_pointer)) bool __cdecl
+H2UsePointBlankPose(std::uintptr_t player, std::uintptr_t item) {
+    return TrackedPointBlankFirearm(player, item);
+}
 namespace NativeMelee {
+void MissionRestarted() {
+    hands[0] = hands[1] = {};
+    recentImpacts[0] = recentImpacts[1] = {};
+    flights = {};
+    nextFlight = 0;
+    pendingKnockouts = {};
+    impactReactions = {};
+    trackedPlayer = trackedScene = 0;
+    trackedRecenter = 0;
+}
 bool ReachClear(std::uintptr_t player, std::uintptr_t target, Vec3 from, Vec3 to, bool floorPickup,
                 std::uintptr_t otherBody) {
     Engine engine;
@@ -1058,8 +1210,21 @@ bool Install(float scale, Log log) {
     installed = true;
     if (!InstallDispatch(address(0x11cd00, 0x11b300)) && log)
         log("H2 native melee trigger filter unavailable.");
+    if (!InstallPointBlank(address(0x11d8e9, 0x11bee9), address(0x11c38b, 0x11a98b), log) && log)
+        log("H2 point-blank firearm routing unavailable.");
     if (!InstallStagger(address(0x664c0, 0x64bd0), address(0x189f47, 0x188bf7)) && log)
         log("H2 armed stagger unavailable. Using the native short hit response.");
+    const auto execute = address(0x1276f0, 0x125d40);
+    constexpr unsigned char gogExecute[] = {0xa1, 0x64, 0x8c, 0x6a, 0, 0x56, 0x57, 0x6a, 0,    0x52,
+                                            0x68, 0x89, 0x0f, 0,    0, 0x68, 0xf8, 2,    0x69, 0};
+    constexpr unsigned char steamExecute[] = {0xa1, 0x5c, 0x6c, 0x6a, 0, 0x56, 0x57, 0x6a, 0,    0x52,
+                                              0x68, 0x89, 0x0f, 0,    0, 0x68, 0xf8, 0xe2, 0x68, 0};
+    constexpr unsigned char executeTail[] = {0x8b, 0xce, 0x50, 0xff, 0x97, 0x18, 1, 0, 0, 0x5f, 0x5e, 0xc3};
+    if ((H2ExeProfile::IsSteam() ? Match(execute, steamExecute) : Match(execute, gogExecute)) &&
+        Match(execute + 0x2a, executeTail))
+        executeActorAnimation = Function<ExecuteActorAnimation>(execute);
+    if (log && executeActorAnimation)
+        log("H2 armed hit native animation message verified.");
     if (log)
         log("H2 tracked melee uses native scene contact and CloseCombatHit damage messages for either hand.");
     return true;
@@ -1156,14 +1321,26 @@ void Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip) {
     unsigned primary = 1;
     if (NativeGrip::SupportSocket(player, socket, &primary))
         reservedGrip |= 1u << (1 - primary);
+    const auto supplyGrip = NativeWorldItems::SupplyGripMask();
     for (unsigned side = 0; side < 2; ++side) {
         auto& hand = hands[side];
         const auto& controller = raw.hands[side];
         auto item = ToolInHand(engine, player, native[side], side);
-        const bool bare = !native[side].active;
-        if (bare)
-            item.tool =
-                controller.grip > (hand.held.tool == Tool::Fist ? .52f : .68f) ? Tool::Fist : Tool::Palm;
+        if (!native[side].active) {
+            if (supplyGrip & (1u << side)) {
+                NativeWorldItems::HeldVisualProp supply;
+                if (NativeWorldItems::ReadHeldVisualProp(side, supply) && supply.opaque &&
+                    supply.player == player) {
+                    const auto reference = Ref(engine, supply.object);
+                    std::uintptr_t geometry = 0;
+                    if (reference && Read(supply.object + 8, geometry) && geometry)
+                        item = {supply.object, geometry, reference, Tool::Prop};
+                }
+            } else
+                item.tool =
+                    controller.grip > (hand.held.tool == Tool::Fist ? .52f : .68f) ? Tool::Fist : Tool::Palm;
+        }
+        const bool bare = Bare(item.tool), handContact = HandContact(item.tool);
         if (item.tool == Tool::None || (!side && H2HandLayout::SharedItem(native[0], native[1])) ||
             !tracking.active[side] || !controller.inputValid || !Hands::Fresh(controller.pose, now) ||
             (!bare && item.tool != Tool::Firearm && !(controller.grip > .25f)) ||
@@ -1175,15 +1352,15 @@ void Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip) {
             hand.held.base != item.base || hand.held.tool != item.tool) {
             hand = {};
             hand.held = item;
-            hand.shapeValid = bare || MeasureBlade(engine, item, hand.blade, hand.gripMarker);
+            hand.shapeValid = handContact || MeasureBlade(engine, item, hand.blade, hand.gripMarker);
         }
         const auto& wrist = tracking.pose[side];
         const auto& pose = controller.pose;
         CameraPose mount;
         Sample sample;
-        if (bare) {
-            const bool palm = item.tool == Tool::Palm;
-            const Edge edge{{(palm ? .050f : .105f) * units, 0, 0}, {(palm ? .132f : .105f) * units, 0, 0}};
+        if (handContact) {
+            const bool fist = item.tool == Tool::Fist;
+            const Edge edge{{(fist ? .105f : .050f) * units, 0, 0}, {(fist ? .105f : .132f) * units, 0, 0}};
             sample = HandSample(edge, wrist, wrist, pose, side);
         } else {
             float scale = 1.f;
@@ -1205,7 +1382,7 @@ void Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip) {
         Stroke stroke;
         const bool moving = hand.gesture.Step(sample, units, stroke, item.tool);
         if (hand.touchingImpact) {
-            if (!bare) {
+            if (!handContact) {
                 if (WeaponClearedImpact(hand.impactSample, sample, hand.impactPoint, units)) {
                     hand.touchingImpact = false;
                     hand.gesture.Reset();
@@ -1263,6 +1440,7 @@ void Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip) {
                 const char* route = Cutting(item.tool)           ? "blade"
                                     : item.tool == Tool::Club    ? "club"
                                     : item.tool == Tool::Firearm ? "firearm"
+                                    : item.tool == Tool::Prop    ? "prop"
                                     : item.tool == Tool::Fist    ? "fist"
                                                                  : "palm";
                 char line[180]{};
@@ -1293,6 +1471,8 @@ Stats Snapshot() {
             fistKnockouts,
             throwKnockouts,
             knockoutAnimations,
-            throwAnimations};
+            throwAnimations,
+            pointBlankInstalled,
+            pointBlankRedirects};
 }
 } // namespace NativeMelee

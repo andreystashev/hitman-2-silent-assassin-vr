@@ -195,12 +195,11 @@ bool PartPosition(std::uintptr_t root, const std::uintptr_t* bases, unsigned cou
 void FitFromMagazine(std::uintptr_t base, const CameraPose& clip, const Basis& gun, float units,
                      Vec3& contact, H2FirearmGrip::Fit& fit) {
     std::uintptr_t engine = 0, renderer = 0, resources = 0;
-    std::uint32_t mesh = 0, back = 0;
-    std::array<Vec3, 2> bounds{};
+    std::uint32_t mesh = 0;
+    Vec3 bounds[2]{};
     if (!Read(image + H2ExeProfile::Rva(0x2A8C64), engine) || !Read(engine + 0x18A0, renderer) ||
-        !Read(renderer + 0x20, resources) || !resources || !Read(base + 0x68, mesh) || mesh < 0x3c ||
-        !Read(resources + mesh + 0x18, back) || back != mesh - 0x3c ||
-        !Read(resources + back + 0x24, bounds) || !Finite(bounds[0]) || !Finite(bounds[1]))
+        !Read(renderer + 0x20, resources) || !Read(base + 0x68, mesh) ||
+        !H2WeaponScaleOwner::MeshBounds(resources, mesh, reader, bounds))
         return;
     const auto span = Scale(Subtract(bounds[0], bounds[1]), 1.f / units);
     if (span.x <= 0 || span.y <= 0 || span.z <= 0)
@@ -340,10 +339,10 @@ bool PlacePhysicalPart(const FrameItem& frame, bool viewSpace, const NativeWeapo
     return true;
 }
 struct FrameCache {
-    bool initialized = false, usable = false, indexObserved = false, cacheObserved = false,
-         matchObserved = false;
+    bool initialized = false, usable = false, includesRight = false, indexObserved = false,
+         cacheObserved = false, matchObserved = false;
     H2WeaponScaleOwner::FrameKey key;
-    std::uintptr_t player = 0, manager = 0;
+    std::uintptr_t player = 0, manager = 0, table = 0;
     std::array<FrameItem, 2> items{};
     float requested = 1.f;
 };
@@ -385,9 +384,9 @@ void PrepareAttachment(FrameItem& candidate, const H2WeaponScaleOwner::FrameKey&
     if (!rigLive || !candidate.haveNativeRoot)
         return;
     CameraPose support;
-    unsigned primary = 1;
-    if (NativeGrip::SupportSocket(lease.player, support, &primary) &&
-        (custom ? side == primary : side != primary))
+    // The second wrist is solved against the native held root. Applying a
+    // one-handed visual grip correction afterwards separates gun and hand.
+    if (NativeGrip::SupportSocket(lease.player, support))
         return;
     const auto& arm = rig.arm[side];
     if (!arm.active || !arm.holding || !ValidatePose(arm.wrist, .05f))
@@ -408,7 +407,8 @@ void PrepareAttachment(FrameItem& candidate, const H2WeaponScaleOwner::FrameKey&
             named && (H2BreakAction::Revolver(name.data()) || H2BreakAction::Weapon(name.data()));
         auto local = firearm ? model.contact : marker;
         const bool knife = !firearm && named && KnifeHandle(name.data(), local);
-        const bool fitPalm = knife || (named && !std::strcmp(name.data(), "RifleM4A1"));
+        const bool fitPalm =
+            knife || candidate.breakAction || (named && !std::strcmp(name.data(), "RifleM4A1"));
         const auto mounted = Add(native.position, H2FirearmGrip::Transform(native.basis, local));
         const auto palm = H2FirearmGrip::Palm(arm.wrist, units, arm.fingers, arm.fingersValid);
         // Seat slim handles behind the finger pads, closer to the knuckles.
@@ -434,11 +434,12 @@ void PrepareAttachment(FrameItem& candidate, const H2WeaponScaleOwner::FrameKey&
         }
     }
 }
-bool Refresh(const H2WeaponScaleOwner::FrameKey& key, std::uintptr_t table) {
+bool Refresh(const H2WeaponScaleOwner::FrameKey& key, std::uintptr_t table, bool includeRight) {
     FrameCache next;
     next.initialized = true;
     next.key = key;
     next.requested = NativeWeaponScale::Factor();
+    next.includesRight = includeRight;
     std::uintptr_t system = 0, main = 0, setter = 0;
     ++frameRefreshes;
     if (!Context(next.player) || (!key.camera && NativeCamera::InputContext() != VRIPC::kInputOptic)) {
@@ -447,14 +448,16 @@ bool Refresh(const H2WeaponScaleOwner::FrameKey& key, std::uintptr_t table) {
         return false;
     }
     if (!Read(image + H2ExeProfile::Rva(0x2A8C64), system) || !system || !Read(system + 0x170C, main) ||
-        main != key.scene || !Read(key.scene, main) || main != table || !Read(table + 0x120, setter) ||
-        setter != RenderAt(glBackend ? 0x33F0 : 0x3500) || !Read(key.scene + 0xB1, next.manager) ||
-        !next.manager) {
+        main != key.scene || !Read(key.scene, next.table) || !next.table || (table && next.table != table) ||
+        !Read(next.table + 0x120, setter) || setter != RenderAt(glBackend ? 0x33F0 : 0x3500) ||
+        !Read(key.scene + 0xB1, next.manager) || !next.manager) {
         ++frameSceneRejected;
         frameCache = next;
         return false;
     }
-    for (unsigned side = 0; side < 2; ++side) {
+    // Stock right-hand geometry needs no intervention until physical reload
+    // publishes a moving part. A late reload can expand the current cache.
+    for (unsigned side = 0; side < (includeRight ? 2u : 1u); ++side) {
         H2HandLayout::Hand hand;
         if (!H2HandLayout::ReadHand(image, next.player, side, reader, hand) || !hand.active)
             continue;
@@ -546,8 +549,9 @@ static void PreArguments(std::uintptr_t draw, std::uintptr_t scene, std::uintptr
         std::uintptr_t actualTable = 0;
         CameraPose identity;
         identity.basis = {{0, 0, 1}, {0, 1, 0}, {1, 0, 0}};
-        if (args[0] == draw && Read(scene, actualTable) && actualTable == table && Read(draw, pose) &&
-            args[1] == draw + 0x24 && H2WeaponScaleMath::ScaleDraw(pose, identity, {}, 1.5f, pending.pose)) {
+        if (args[0] == draw && Read(scene, actualTable) && actualTable && (!table || actualTable == table) &&
+            Read(draw, pose) && args[1] == draw + 0x24 &&
+            H2WeaponScaleMath::ScaleDraw(pose, identity, {}, 1.5f, pending.pose)) {
             args[0] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&pending.pose));
             args[1] = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(&pending.pose.position));
             pending.valid = true;
@@ -564,16 +568,17 @@ static void PreArguments(std::uintptr_t draw, std::uintptr_t scene, std::uintptr
     }
     const bool custom = H2WeaponScalePolicy::CustomAdjustments;
     const bool physicalActive = NativeWeapon::PhysicalPartsActive();
-    if (!VRBridge::Ready())
-        return;
     const auto frame = NativeCamera::CurrentFrame();
     const auto now = GetTickCount();
     const H2WeaponScaleOwner::FrameKey key{scene, frame.pair, now / 16, frame.eye, frame.cameraApplied};
-    if (!custom && !physicalActive && !key.camera)
+    const bool includeRight = custom || physicalActive;
+    if (!includeRight && !key.camera)
         return;
+    // Context and live renderer identity are verified on cache refresh and
+    // again for each actual owned draw, rather than for every world mesh.
     if (!frameCache.initialized || frameCache.requested != NativeWeaponScale::Factor() ||
-        !H2WeaponScaleOwner::SameFrame(frameCache.key, key))
-        Refresh(key, table);
+        !H2WeaponScaleOwner::SameFrame(frameCache.key, key) || (includeRight && !frameCache.includesRight))
+        Refresh(key, table, includeRight);
     const auto& left = frameCache.items[0];
     if (!frameCache.usable ||
         (!custom && !physicalActive && (!left.count || (left.attachmentReady && !left.lease.contacted))))
@@ -662,10 +667,10 @@ static void PreArguments(std::uintptr_t draw, std::uintptr_t scene, std::uintptr
         CameraPose child, drawPose;
         H2HandLayout::Hand hand;
         if (!Context(player) || player != savedLease.player || !Read(scene, sceneTable) ||
-            sceneTable != table || !Read(sceneTable + 0x120, setter) ||
-            setter != RenderAt(glBackend ? 0x33F0 : 0x3500) || !Read(base + 0x5A, baseId) ||
-            (baseId & 0x7fff) != (drawId & 0x7fff) || !Read(base + 0x54, entity) || !entity ||
-            !Read(entity + 8, entityBase) || entityBase != base ||
+            sceneTable != frameCache.table || (table && sceneTable != table) ||
+            !Read(sceneTable + 0x120, setter) || setter != RenderAt(glBackend ? 0x33F0 : 0x3500) ||
+            !Read(base + 0x5A, baseId) || (baseId & 0x7fff) != (drawId & 0x7fff) ||
+            !Read(base + 0x54, entity) || !entity || !Read(entity + 8, entityBase) || entityBase != base ||
             !H2HandLayout::ReadHand(image, frameCache.player, side, reader, hand) || !hand.active ||
             hand.reference != savedLease.handRef || Resolve(hand.reference) != savedLease.item ||
             static_cast<std::uint32_t>(VRBridge::RecenterAck()) != savedLease.recenter ||
@@ -837,14 +842,15 @@ static void Publish(const Lease& lease) {
     ReleaseSRWLockExclusive(&lock);
     ++applied;
 }
-struct AmmoDraw {
+struct HeldPropDraw {
     std::array<std::uintptr_t, 65> bases{};
     unsigned count = 0;
     CameraPose source{}, mounted{};
     float units = 100.f;
+    bool opaque = false;
 };
-static bool RemountAmmoDraw(std::uintptr_t scene, std::uintptr_t draw, const NativeCamera::Frame& frame,
-                            CameraPose& result, std::uintptr_t& geometry) {
+static bool RemountHeldPropDraw(std::uintptr_t scene, std::uintptr_t draw, const NativeCamera::Frame& frame,
+                                CameraPose& result, std::uintptr_t& geometry, bool& opaque) {
     if (!frame.cameraApplied || !frame.pair || frame.eye >= 2 || !frame.renderCamera)
         return false;
     std::uintptr_t system = 0, main = 0, view = 0, manager = 0;
@@ -853,7 +859,7 @@ static bool RemountAmmoDraw(std::uintptr_t scene, std::uintptr_t draw, const Nat
         return false;
     struct Pair {
         std::uint64_t index = 0;
-        AmmoDraw ammo[2]{};
+        HeldPropDraw ammo[2]{};
     };
     static thread_local Pair pair;
     // Both eye passes consume the same item graph and world-space palm pose.
@@ -865,8 +871,8 @@ static bool RemountAmmoDraw(std::uintptr_t scene, std::uintptr_t draw, const Nat
         const bool solved = NativeRig::VisualSnapshot(rig) && rig.stereoPair == frame.pair;
         const bool tracked = NativeHands::GetVisualTargets(targets) && targets.stereoPair == frame.pair;
         for (unsigned side = 0; side < 2; ++side) {
-            NativeWorldItems::HeldAmmo held;
-            if (!NativeWorldItems::ReadHeldAmmo(side, held))
+            NativeWorldItems::HeldVisualProp held;
+            if (!NativeWorldItems::ReadHeldVisualProp(side, held))
                 continue;
             const CameraPose* wrist = nullptr;
             if (solved && rig.player == held.player && rig.arm[side].active)
@@ -874,12 +880,30 @@ static bool RemountAmmoDraw(std::uintptr_t scene, std::uintptr_t draw, const Nat
             else if (tracked && targets.player == held.player && targets.active[side])
                 wrist = &targets.pose[side];
             auto& entry = pair.ammo[side];
-            if (!wrist || !NativeBody::WorldRoot(held.object, reader, entry.source) ||
+            if (!wrist)
+                continue;
+            const bool attached = !held.opaque && NativeWeaponScale::StockHeldPose(held.object, entry.source);
+            if ((!attached && !NativeBody::WorldRoot(held.object, reader, entry.source)) ||
                 !H2WeaponScaleOwner::Enumerate(image, held.object, reader, entry.bases, entry.count))
                 continue;
-            entry.mounted =
-                H2ItemMotion::SupplyHandPose(*wrist, held.center, held.palmClearance, held.units, side);
+            if (held.opaque)
+                entry.mounted =
+                    H2ItemMotion::SupplyHandPose(*wrist, held.center, held.palmClearance, held.units, side);
+            else if (held.binocular && attached)
+                entry.mounted = H2ItemMotion::BinocularHandPose(*wrist, entry.source, held.units, side);
+            else
+                entry.mounted = H2ItemMotion::OpticHandPose(*wrist, held.center, held.units, side,
+                                                            attached ? &entry.source.basis : nullptr);
+            if (!held.opaque && !held.binocular && solved && wrist == &rig.arm[side].wrist) {
+                const auto& arm = rig.arm[side];
+                const auto palm = H2FirearmGrip::Palm(*wrist, held.units, arm.fingers, arm.fingersValid);
+                const auto nominal = Add(
+                    wrist->position,
+                    H2WeaponScaleMath::Transform(wrist->basis, {.108f * held.units, 0, .022f * held.units}));
+                entry.mounted.position = Add(entry.mounted.position, Subtract(palm, nominal));
+            }
             entry.units = held.units;
+            entry.opaque = held.opaque;
         }
     }
     if (!pair.ammo[0].count && !pair.ammo[1].count)
@@ -913,6 +937,7 @@ static bool RemountAmmoDraw(std::uintptr_t scene, std::uintptr_t draw, const Nat
         if (!H2WeaponScaleMath::RemountDraw(original, root, destination, 1.f, result))
             return false;
         geometry = base;
+        opaque = entry.opaque;
         return true;
     }
     return false;
@@ -924,40 +949,40 @@ static void __attribute__((thiscall)) SetterHook(void* scene, const CameraPose* 
     // weapon draws such as D3D+9228. Never inspect beyond a matrix unless the
     // native position pointer proves the exact contiguous draw-record layout.
     ++setterCalls;
-    std::uintptr_t table = 0;
     if (NativeVisibility::SelectCartridgeDraw(reinterpret_cast<std::uintptr_t>(scene),
                                               reinterpret_cast<std::uintptr_t>(basis))) {
         originalSetter(scene, basis, position, nearOffset, scale);
         return;
     }
-    CameraPose ammo;
-    std::uintptr_t ammoGeometry = 0;
+    CameraPose prop;
+    std::uintptr_t propGeometry = 0;
+    bool opaque = false;
     if (basis &&
         reinterpret_cast<std::uintptr_t>(position) == reinterpret_cast<std::uintptr_t>(basis) + 0x24 &&
-        NativeWorldItems::SupplyGripMask() &&
-        RemountAmmoDraw(reinterpret_cast<std::uintptr_t>(scene), reinterpret_cast<std::uintptr_t>(basis),
-                        NativeCamera::CurrentFrame(), ammo, ammoGeometry)) {
-        NativeVisibility::MarkOpaqueAmmoDraw(ammoGeometry);
-        originalSetter(scene, &ammo, &ammo.position, nearOffset, scale);
+        NativeWorldItems::HeldVisualPropMask() &&
+        RemountHeldPropDraw(reinterpret_cast<std::uintptr_t>(scene), reinterpret_cast<std::uintptr_t>(basis),
+                            NativeCamera::CurrentFrame(), prop, propGeometry, opaque)) {
+        if (opaque)
+            NativeVisibility::MarkOpaqueAmmoDraw(propGeometry);
+        originalSetter(scene, &prop, &prop.position, nearOffset, scale);
         return;
     }
     std::uint32_t args[] = {static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(basis)),
                             static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(position))};
     pending.valid = false;
-    if (basis &&
-        reinterpret_cast<std::uintptr_t>(position) == reinterpret_cast<std::uintptr_t>(basis) + 0x24) {
-        Read(reinterpret_cast<std::uintptr_t>(scene), table);
-        PreArguments(reinterpret_cast<std::uintptr_t>(basis), reinterpret_cast<std::uintptr_t>(scene), table,
+    if (basis && reinterpret_cast<std::uintptr_t>(position) == reinterpret_cast<std::uintptr_t>(basis) + 0x24)
+        PreArguments(reinterpret_cast<std::uintptr_t>(basis), reinterpret_cast<std::uintptr_t>(scene), 0,
                      args);
+    if (!pending.valid) {
+        originalSetter(scene, basis, position, nearOffset, scale);
+        return;
     }
     // Copy before calling through: a nested native setter must not replace
     // this draw's private matrix or publish a different item's lease.
     const auto prepared = pending;
     pending.valid = false;
-    originalSetter(scene, prepared.valid ? &prepared.pose : basis,
-                   prepared.valid ? &prepared.pose.position : position, nearOffset, scale);
-    if (prepared.valid)
-        Publish(prepared.lease);
+    originalSetter(scene, &prepared.pose, &prepared.pose.position, nearOffset, scale);
+    Publish(prepared.lease);
 }
 #ifdef H2_WEAPON_SCALE_FIXTURE
 extern "C" void* H2WeaponScaleSetterFixtureHook(void* original) {
@@ -1162,6 +1187,9 @@ bool ReloadMount(std::uintptr_t item, unsigned side, std::uint64_t pair, CameraP
 bool RenderedGrip(std::uintptr_t item, CameraPose& root, float& scale) {
     std::uintptr_t player = 0;
     if (!item || !Context(player))
+        return false;
+    CameraPose support;
+    if (NativeGrip::SupportSocket(player, support))
         return false;
     std::array<Lease, 2> published;
     AcquireSRWLockShared(&lock);

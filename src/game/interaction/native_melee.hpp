@@ -17,6 +17,7 @@ void ConstrainWrist(std::uintptr_t player, unsigned side, NativeCameraMath::Vec3
 void TrackThrow(std::uintptr_t item, std::uint32_t reference, NativeCameraMath::Vec3 origin,
                 std::uint32_t tick);
 void Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip);
+void MissionRestarted();
 struct Stats {
     bool installed = false;
     unsigned long swings[2]{}, contacts[2]{}, hits[2]{};
@@ -27,6 +28,8 @@ struct Stats {
     unsigned long throwKnockouts = 0;
     unsigned long knockoutAnimations = 0;
     unsigned long throwAnimations = 0;
+    bool pointBlankInstalled = false;
+    unsigned long pointBlankRedirects = 0;
 };
 Stats Snapshot();
 } // namespace NativeMelee

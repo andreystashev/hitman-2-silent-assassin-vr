@@ -98,6 +98,11 @@ void RefreshControls() {
 }
 } // namespace NativeUI
 namespace NativeWorldItems {
+void BeginOpticalGrips(std::uintptr_t, const Hands::TrackingFrame&) {
+}
+unsigned ObserveOpticalGrips(std::uintptr_t, const Hands::TrackingFrame&, unsigned) {
+    return 0;
+}
 bool StowInInventory(std::uintptr_t player, std::uint32_t ref, unsigned side) {
     if (player != Fixture::actor || ref != 11 || side != 1)
         return false;
@@ -277,6 +282,13 @@ int main() {
     useBinocular = &UseTool;
     const auto inactive = NativeOptic::Mode::None;
     TickBinocular(actor, scene, inactive, true, hands, tracking, true, 100);
+    tracking.hands[0].pose.tick = 220;
+    TickBinocular(actor, scene, inactive, true, hands, tracking, true, 220);
+    Check(toolEntries == 0, "raising an ungripped binocular cannot enter its view");
+    binocularGesture.Reset();
+    tracking.hands[0].grip = 1.f;
+    tracking.hands[0].pose.tick = 100;
+    TickBinocular(actor, scene, inactive, true, hands, tracking, true, 100);
     tracking.hands[0].pose.tick = 219;
     TickBinocular(actor, scene, inactive, true, hands, tracking, true, 219);
     Check(toolEntries == 0, "held binocular needs a sustained raise");
@@ -288,6 +300,7 @@ int main() {
     TickBinocular(actor, scene, inactive, true, hands, tracking, true, 340);
     Check(toolEntries == 1, "waiting for native optical acknowledgement prevents duplicate requests");
 
+    tracking.hands[0].grip = 0.f;
     toggleGoggles = &ToggleGoggles;
     hands[0] = {};
     hands[1] = {11, true};

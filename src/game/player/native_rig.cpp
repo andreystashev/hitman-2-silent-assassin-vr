@@ -1,8 +1,10 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "h2_skeleton_reader.hpp"
 #include "shared/h2_exe_profile.hpp"
 #include "MinHook.h"
 #include "native_rig.hpp"
+#include "h2_view_policy.hpp"
 #include "native_rig_math.hpp"
 #include "native_hands.hpp"
 #include "game/interaction/native_inventory.hpp"
@@ -221,8 +223,7 @@ bool ShoulderIdentity(std::uintptr_t modifier, Bone* bones, std::uint32_t primit
         return false;
     H2Skeleton::Metadata m;
     H2AimPoseChannels::Mask body{};
-    if (!H2Skeleton::Load(
-            image, player, [](auto at, auto& v) { return Read(at, v); }, m) ||
+    if (!H2Skeleton::Load(image, player, H2Skeleton::ProcessReader{}, m) ||
         m.primitive - m.resources != primitive || !H2AimPoseChannels::BodyMask(m, body) ||
         !H2Skeleton::Animated(
             image, m, [](auto at, auto& v) { return Read(at, v); }, animated) ||
@@ -284,7 +285,7 @@ void Solve(std::uintptr_t modifier, Bone* bones, std::uint32_t primitive, std::u
     const auto address = reinterpret_cast<std::uintptr_t>(bones);
     lastPlayer = player;
     lastBones = address;
-    const auto read = [](auto at, auto& value) { return Read(at, value); };
+    const H2Skeleton::ProcessReader read;
     H2AnimationState::Ownership ownership;
     if (!H2AnimationState::Capture(image, player, read, ownership))
         H2AnimationState::CaptureMeleeTail(image, player, read, ownership);
@@ -307,7 +308,7 @@ void Solve(std::uintptr_t modifier, Bone* bones, std::uint32_t primitive, std::u
     }
     // A verified one-hand reload may set the general action flag. Its other
     // firearm still needs a current solved wrist; unrelated actions stay native.
-    if (action && !independent)
+    if (action && !independent && !H2ViewPolicy::StaleLocomotionAction(image, player, read))
         return;
     if (ownership.hands == 3 && !reload) {
         NativeRig::Suspend();

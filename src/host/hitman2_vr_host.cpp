@@ -36,6 +36,7 @@
 #include "shared/h2_audio_ipc.hpp"
 #include "shared/audio/audio_guard.hpp"
 #include "theater_panel.hpp"
+#include "game/ui/h2_main_menu_layout.hpp"
 #include "meta_runtime.hpp"
 
 #ifdef HITMAN2_OPENXR_HOST
@@ -524,8 +525,16 @@ class Renderer {
         return true;
     }
     bool UploadGPU(unsigned eye, ID3D11Texture2D* image,
-                   const std::shared_ptr<H2On12::ImageLease>& lease = {}) {
+                   const std::shared_ptr<H2On12::ImageLease>& lease = {}, unsigned cropX = 0,
+                   unsigned cropY = 0, bool scope = false) {
         const auto start = FrameMetrics::Counter();
+        OpaqueMono::Rect fit{};
+        if (scope) {
+            float aspect = 0;
+            if (!PrepareOpaqueMono(aspect))
+                return false;
+            fit = OpaqueMono::Fit(width, height, aspect, float(width) / height);
+        }
         int index = 0;
         const auto result = chainIndex(session, chains[eye], &index);
         if (OVR_FAILURE(result) || index < 0 || static_cast<unsigned>(index) >= textures[eye].size())
@@ -541,7 +550,7 @@ class Renderer {
                         return false;
                     target = std::move(created);
                 }
-                if (!lease->Draw(target->rtv.p, width, height) ||
+                if (!lease->Draw(target->rtv.p, width, height, cropX, cropY, fit) ||
                     (target->intermediate.p && !H2On12::CopyTo(context, texture, target->intermediate.p)))
                     return false;
             } catch (const std::bad_alloc&) {
@@ -556,7 +565,7 @@ class Renderer {
         return true;
     }
     std::vector<std::uint32_t> opaquePixels;
-    bool UploadOpaqueMono(const unsigned char* pixels, unsigned stride) {
+    bool PrepareOpaqueMono(float& aspect) {
         const auto& left = hmd.DefaultEyeFov[0];
         const auto& right = hmd.DefaultEyeFov[1];
         const float horizontal = std::max({left.LeftTan, left.RightTan, right.LeftTan, right.RightTan});
@@ -572,8 +581,15 @@ class Renderer {
             layer.Fov[eye] = {vertical, vertical, horizontal, horizontal};
             layer.RenderPose[eye].Orientation.w = 1;
         }
+        aspect = horizontal / vertical;
+        return true;
+    }
+    bool UploadOpaqueMono(const unsigned char* pixels, unsigned stride) {
+        float aspect = 0;
+        if (!PrepareOpaqueMono(aspect))
+            return false;
         try {
-            if (!OpaqueMono::Compose(pixels, width, height, stride, horizontal / vertical, opaquePixels))
+            if (!OpaqueMono::Compose(pixels, width, height, stride, aspect, opaquePixels))
                 return false;
         } catch (const std::bad_alloc&) {
             Error(kGraphicsFailed,
@@ -830,7 +846,7 @@ struct Source {
     bool PublishNativeControls(const ControllerInput::Input& input, const ControllerInput::Settings& settings,
                                ControllerInput::Context context, DWORD now, bool previewInventory = false,
                                bool closeHeldInventory = false, bool wristInventory = false,
-                               bool wristHud = false) {
+                               bool wristHud = false, unsigned opticMovement = 0) {
         const bool active = context == ControllerInput::Context::Map ||
                             context == ControllerInput::Context::Optic ||
                             context == ControllerInput::Context::Inventory;
@@ -868,6 +884,7 @@ struct Source {
         }
         nativeBlocked &= mask;
         mask &= ~nativeBlocked;
+        mask |= opticMovement;
         if (previewInventory)
             mask |= NativeUIIPC::PreviewInventory;
         if (wristInventory)
@@ -1114,6 +1131,7 @@ struct CapturedEye {
     H2On12::Backend gpuBackend = H2On12::Backend::On12;
     bool on12Transport = false;
     bool wgcTransport = false;
+    unsigned cropX = 0, cropY = 0;
 };
 using CommittedFrames = StereoPair::CommittedFrames<VRIPC::EyeMetadata>;
 
@@ -1153,8 +1171,10 @@ bool ReadEye(const VRIPC::EyeFrame& shared, CapturedEye& eye, DWORD minimumTick)
     std::memcpy(&metadata, &shared.metadata, sizeof(metadata));
     if (!ValidMetadata(metadata, false) || static_cast<LONG>(metadata.tick - minimumTick) < 0)
         return false;
-    if ((eye.wgcTransport || eye.on12Transport) && metadata.poseValid == VRIPC::kSceneFrame &&
-        metadata.frameId <= eye.metadata.frameId) {
+    if ((eye.wgcTransport || eye.on12Transport) &&
+        (static_cast<LONG>(metadata.tick - eye.metadata.tick) < 0 ||
+         (eye.metadata.poseValid == VRIPC::kSceneFrame && metadata.poseValid == VRIPC::kSceneFrame &&
+          metadata.frameId <= eye.metadata.frameId))) {
         MemoryBarrier();
         if (InterlockedCompareExchange(sequence, 0, 0) == before)
             eye.cpuSequence = before;
@@ -1180,6 +1200,7 @@ bool ReadEye(const VRIPC::EyeFrame& shared, CapturedEye& eye, DWORD minimumTick)
     eye.metadata = metadata;
     eye.on12Transport = false;
     eye.wgcTransport = false;
+    eye.cropX = eye.cropY = 0;
     eye.gpuLease.reset();
     eye.gpuTexture.Reset();
     eye.readTotalUs += FrameMetrics::Microseconds(readStart);
@@ -1209,6 +1230,7 @@ bool ReadEye(const VRIPC::EyeFrame& shared, CapturedEye& eye, DWORD minimumTick)
     texture->AddRef();
     eye.on12Transport = true;
     eye.wgcTransport = false;
+    eye.cropX = eye.cropY = 0;
     eye.gpuBackend = consumer.backend;
     InterlockedIncrement(&eye.sequence);
     eye.sourceRate.Observe(GetTickCount());
@@ -1217,15 +1239,64 @@ bool ReadEye(const VRIPC::EyeFrame& shared, CapturedEye& eye, DWORD minimumTick)
     return true;
 }
 
+bool ReadGPUPanel(H2On12::Consumer& consumer, CapturedEye (&eyes)[2], DWORD minimumTick, DWORD pid,
+                  ID3D11Device* device, ID3D11DeviceContext* context) {
+    const auto begin = FrameMetrics::Counter();
+    if (!consumer.Poll(pid, device, context, true, true))
+        return false;
+    // A panel must supersede the most recent complete input, including a
+    // CPU fallback. Use the next tick when switching from a scene frame.
+    for (const auto& eye : eyes)
+        if (eye.sequence) {
+            const auto tick = eye.metadata.tick + (eye.metadata.poseValid == VRIPC::kSceneFrame ? 1u : 0u);
+            if (static_cast<LONG>(tick - minimumTick) > 0)
+                minimumTick = tick;
+        }
+    H2On12::Consumer::Panel panel;
+    if (!consumer.ReadLatestPanel(minimumTick, panel))
+        return false;
+    auto metadata = panel.meta;
+    H2MainMenuLayout::CropRect crop{0, 0, metadata.width, metadata.height};
+    if (metadata.poseValid == VRIPC::kGpuStockMenuFrame) {
+        crop = H2MainMenuLayout::Crop(metadata.width, metadata.height);
+        metadata.width = crop.width;
+        metadata.height = crop.height;
+        metadata.stride = crop.width * 4;
+        metadata.poseValid = VRIPC::kUiFrame;
+    }
+    if (!ValidMetadata(metadata, false)) {
+        consumer.RequestCPU("invalid_panel_metadata");
+        return false;
+    }
+    auto& frame = eyes[0];
+    frame.metadata = metadata;
+    frame.cropX = crop.x;
+    frame.cropY = crop.y;
+    frame.gpuTexture.Reset();
+    frame.gpuLease = std::move(panel.lease);
+    frame.on12Transport = true;
+    frame.gpuBackend = consumer.backend;
+    frame.wgcTransport = false;
+    ++frame.sequence;
+    frame.sourceRate.Observe(GetTickCount());
+    frame.readTotalUs += FrameMetrics::Microseconds(begin);
+    ++frame.readCalls;
+    return true;
+}
+
 bool ReadGPUPair(H2On12::Consumer& consumer, CapturedEye (&eyes)[2], DWORD minimumTick, DWORD pid,
                  ID3D11Device* device, ID3D11DeviceContext* context) {
     const auto begin = FrameMetrics::Counter();
-    if (!consumer.Poll(pid, device, context, true))
+    if (!consumer.Poll(pid, device, context, true, true))
         return false;
     DWORD minimum[2] = {minimumTick, minimumTick};
     for (unsigned eye = 0; eye < 2; ++eye)
-        if (eyes[eye].sequence && static_cast<LONG>(eyes[eye].metadata.tick - minimumTick) > 0)
-            minimum[eye] = eyes[eye].metadata.tick;
+        if (eyes[eye].sequence) {
+            const auto tick =
+                eyes[eye].metadata.tick + (eyes[eye].metadata.poseValid != VRIPC::kSceneFrame ? 1u : 0u);
+            if (static_cast<LONG>(tick - minimumTick) > 0)
+                minimum[eye] = tick;
+        }
     H2On12::Consumer::Pair pair;
     if (!consumer.ReadLatestPair(minimum, pair))
         return false;
@@ -1242,6 +1313,7 @@ bool ReadGPUPair(H2On12::Consumer& consumer, CapturedEye (&eyes)[2], DWORD minim
         frame.on12Transport = true;
         frame.gpuBackend = consumer.backend;
         frame.wgcTransport = false;
+        frame.cropX = frame.cropY = 0;
         ++frame.sequence;
         frame.sourceRate.Observe(GetTickCount());
         frame.readTotalUs += elapsed / 2;
@@ -1278,6 +1350,7 @@ bool ReadWGCPair(H2Wgc::Consumer& consumer, CapturedEye (&eyes)[2], DWORD minimu
         frame.gpuTexture.p = textures[eye];
         frame.on12Transport = false;
         frame.wgcTransport = true;
+        frame.cropX = frame.cropY = 0;
         ++frame.sequence;
         frame.sourceRate.Observe(GetTickCount());
         frame.readTotalUs += elapsed / 2;
@@ -1484,8 +1557,11 @@ class TouchControls {
             lastPoll = now;
         }
         ControllerInput::Input sample{};
-        sample.opticalRifle = source.shared && InterlockedCompareExchange(&source.shared->inputContext, 0,
-                                                                          0) == VRIPC::kInputOptic;
+        const auto nativeContext = source.shared
+                                       ? InterlockedCompareExchange(&source.shared->inputContext, 0, 0)
+                                       : VRIPC::kInputUnknown;
+        sample.opticalRifle = nativeContext == VRIPC::kInputOptic;
+        sample.opticalMobile = sample.opticalRifle || nativeContext == VRIPC::kInputBinocular;
         for (unsigned hand = 0; hand < 2; ++hand) {
             if ((connected & (1u << hand)) == 0)
                 continue;
@@ -1539,9 +1615,6 @@ class TouchControls {
                                                   &sample.bodyTurnTick, &sample.bodyTurnSequence);
         sample.dragging = NativeUIIPC::Fresh(source.uiFrame, now) && source.uiFrame.gameplay &&
                           (source.uiFrame.enabled & NativeUIIPC::Dragging);
-        sample.truckPassenger = NativeUIIPC::Fresh(source.uiFrame, now) && source.uiFrame.gameplay &&
-                                (source.uiFrame.enabled & NativeUIIPC::TruckPassenger);
-        sample.truckLocked = sample.truckPassenger && (source.uiFrame.enabled & NativeUIIPC::TruckLocked);
         sample.leftMagazineRelease = NativeUIIPC::Fresh(source.uiFrame, now) &&
                                      (source.uiFrame.enabled & NativeUIIPC::LeftMagazineRelease);
         const bool floorPicker = context == ControllerInput::Context::Map &&
@@ -1605,10 +1678,24 @@ class TouchControls {
             heldInventory_.started = now;
             desired.keys['E'] = desired.actionList = false;
         }
+        unsigned opticMovement = 0;
+        if (context == ControllerInput::Context::Optic && sample.opticalMobile) {
+            if (desired.keys['W'])
+                opticMovement |= NativeUIIPC::OpticForward;
+            if (desired.keys['S'])
+                opticMovement |= NativeUIIPC::OpticBack;
+            if (desired.keys['A'])
+                opticMovement |= NativeUIIPC::OpticLeft;
+            if (desired.keys['D'])
+                opticMovement |= NativeUIIPC::OpticRight;
+            if (desired.keys[ControllerInput::Shift])
+                opticMovement |= NativeUIIPC::OpticRun;
+        }
         const bool nativeControls = source.PublishNativeControls(
             sample, controls, context, now, heldInventory_.opening,
             heldInventory_.open && (!holdActions || heldInventory_.returnToActions),
-            (heldInventory_.opening || heldInventory_.open) && holdActions, inActionFlow && holdActions);
+            (heldInventory_.opening || heldInventory_.open) && holdActions, inActionFlow && holdActions,
+            opticMovement);
         if (nativeControls && context == ControllerInput::Context::Inventory) {
             for (unsigned key :
                  std::array<unsigned, 8>{ControllerInput::Up, ControllerInput::Down, ControllerInput::Left,
@@ -2059,6 +2146,7 @@ int RunCapture(DWORD pid, unsigned seconds) {
             mapperContext = ControllerInput::Context::Optic;
             break;
         case VRIPC::kInputBinocular:
+        case VRIPC::kInputKeyhole:
             mapperContext = ControllerInput::Context::Optic;
             break;
         default:
@@ -2083,6 +2171,7 @@ int RunCapture(DWORD pid, unsigned seconds) {
                                          renderer.inventoryPose);
         for (unsigned eye = 0; eye < 2; ++eye)
             ReadEye(source.shared->eyes[eye], eyes[eye], start);
+        ReadGPUPanel(on12Consumer, eyes, start, source.pid, renderer.device, renderer.context);
         ReadGPUPair(on12Consumer, eyes, start, source.pid, renderer.device, renderer.context);
         const auto captureNow = GetTickCount();
         const bool sceneContext = context != VRIPC::kInputMenu && context != VRIPC::kInputSuspended &&
@@ -2143,7 +2232,8 @@ int RunCapture(DWORD pid, unsigned seconds) {
                     const auto& f = eyes[sourceEye].metadata;
                     if (!((eyes[sourceEye].on12Transport || eyes[sourceEye].wgcTransport)
                               ? renderer.UploadGPU(eye, eyes[sourceEye].gpuTexture.p,
-                                                   eyes[sourceEye].gpuLease)
+                                                   eyes[sourceEye].gpuLease, eyes[sourceEye].cropX,
+                                                   eyes[sourceEye].cropY, opaque)
                           : opaque ? renderer.UploadOpaqueMono(eyes[sourceEye].pixels.data(), f.stride)
                                    : renderer.Upload(eye, eyes[sourceEye].pixels.data(), f.stride))) {
                         uploadFailed = true;
@@ -2151,9 +2241,11 @@ int RunCapture(DWORD pid, unsigned seconds) {
                     }
                 }
                 if (uploadFailed) {
-                    if (stereo && (eyes[0].wgcTransport || (eyes[0].gpuLease && eyes[1].gpuLease)) &&
-                        SUCCEEDED(renderer.device->GetDeviceRemovedReason())) {
-                        if (eyes[0].wgcTransport)
+                    const bool recoverableGPU =
+                        stereo ? (eyes[0].wgcTransport || (eyes[0].gpuLease && eyes[1].gpuLease))
+                               : bool(eyes[monoEye].gpuLease);
+                    if (recoverableGPU && SUCCEEDED(renderer.device->GetDeviceRemovedReason())) {
+                        if (stereo && eyes[0].wgcTransport)
                             wgcConsumer.InvalidTexture();
                         else
                             on12Consumer.RequestCPU("gpu_swapchain_upload_failed");
@@ -2163,8 +2255,8 @@ int RunCapture(DWORD pid, unsigned seconds) {
                             eye.sequence = 0;
                             eye.wgcTransport = false;
                         }
-                        // The first swapchain may already have advanced. Wait
-                        // for a fresh complete CPU pair before submitting it.
+                        // A swapchain may already have advanced. Wait for
+                        // the fresh complete CPU image before submitting it.
                         committed.Reset();
                         continue;
                     }
@@ -2241,7 +2333,8 @@ int RunCapture(DWORD pid, unsigned seconds) {
         for (auto& eye : eyes)
             if (eye.gpuLease) {
                 eye.gpuLease.reset();
-                if (!stereo)
+                const bool submittedPanel = mono && (&eye == &eyes[monoEye]);
+                if (!stereo && !submittedPanel)
                     eye.sequence = 0; // No swapchain owns this discarded eye.
             }
         const unsigned recordingKind =

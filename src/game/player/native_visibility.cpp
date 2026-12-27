@@ -2,6 +2,7 @@
 #define CINTERFACE
 #include <windows.h>
 #include <d3d8.h>
+#include "h2_skeleton_reader.hpp"
 #include "shared/h2_exe_profile.hpp"
 #include "MinHook.h"
 #include "native_visibility.hpp"
@@ -72,16 +73,6 @@ template <class T> bool Read(std::uintptr_t at, T& value) {
                              &got) &&
            got == sizeof value;
 }
-struct SkeletonReader {
-    template <class T> bool operator()(std::uintptr_t at, T& value) const { return Read(at, value); }
-    bool ReadDefinitions(std::uintptr_t at, H2Skeleton::Definition* definitions, unsigned count) const {
-        const auto size = count * sizeof(*definitions);
-        SIZE_T got = 0;
-        return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(at), definitions, size,
-                                 &got) &&
-               got == size;
-    }
-};
 bool Match(std::uintptr_t at, const unsigned char* expected, std::size_t size) {
     unsigned char bytes[32]{};
     SIZE_T got = 0;
@@ -502,7 +493,7 @@ bool FollowChest(std::uintptr_t player, const NativeCamera::Frame& frame,
         sample = {};
         sample.pair = frame.pair;
         sample.player = player;
-        const SkeletonReader read;
+        const H2Skeleton::ProcessReader read;
         H2Skeleton::Metadata skeleton;
         std::uintptr_t posed = 0;
         if (!H2Skeleton::Load(image, player, read, skeleton) ||

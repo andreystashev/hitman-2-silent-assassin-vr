@@ -609,6 +609,16 @@ void NativeMapAndOptics() {
     controller.IndexTrigger[1] = 1;
     f.Poll(ControllerInput::Context::Optic);
     Check(!f.source.fireAllowed[1], "binocular context cannot fire a hidden rifle");
+    controller.Thumbstick[0].y = 1;
+    f.Poll(ControllerInput::Context::Optic);
+    Check(wire.buttons & NativeUIIPC::OpticForward,
+          "binocular walking reaches the cached native movement input");
+    f.shared->inputContext = VRIPC::kInputKeyhole;
+    f.Poll(ControllerInput::Context::Optic);
+    Check(!(wire.buttons & NativeUIIPC::OpticForward), "keyholes retain stock stationary controls");
+    controller.Thumbstick[0].y = 0;
+    f.shared->inputContext = VRIPC::kInputBinocular;
+    f.Poll(ControllerInput::Context::Optic);
     controller.Buttons = ovrButton_B;
     f.Poll(ControllerInput::Context::Optic);
     Check(wire.buttons & NativeUIIPC::Back, "B reaches ScopeExit without opening inventory");
@@ -742,13 +752,14 @@ void NativeBodyDrag() {
     controller.Buttons = 0;
     controller.Thumbstick[0].y = 1;
     f.Poll();
-    Check(KeyEvents(0x1D, true) == 1 && KeyEvents(0x2A, false) == 2 && KeyEvents(0x11, true) == 0,
-          "the native passenger signal holds a low stance and blocks sprint and forward movement");
+    Check(KeyEvents(0x1D, true) == 0 && KeyEvents(0x2A, false) == 1 && KeyEvents(0x11, true) == 1,
+          "retired passenger flags leave normal sprint and movement input alone");
     f.source.uiFrame.tick = f.tick;
     f.source.uiFrame.enabled = 1;
     controller.Thumbstick[0] = {};
     f.Poll();
-    Check(KeyEvents(0x1D, false) == 1, "leaving the truck releases the forced low stance");
+    Check(KeyEvents(0x1D, false) == 0 && KeyEvents(0x11, false) == 1,
+          "no forced posture persists when the old passenger flags disappear");
     f.source.ui = nullptr;
 }
 void CalibratedBodyTurning() {

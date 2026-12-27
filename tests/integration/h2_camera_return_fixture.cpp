@@ -128,6 +128,9 @@ void MissionRestarted(std::uintptr_t player) {
     if (player == Fixture::actor)
         ++restarts;
 }
+std::uint32_t MissionGeneration() {
+    return restarts;
+}
 unsigned bodyGrip = 0;
 unsigned BodyGripMask() {
     return bodyGrip;
@@ -470,6 +473,16 @@ int main() {
         Check(Stack()[0] == 1 && fpRequests == beforeRestart + 1 && ownedFirstPerson == actor &&
                   ownedOriginalStack[1] == 0,
               "restart reusing the actor address discards the old lease and restores controls once");
+        reset();
+        Mode({3, 3, 3, 3, 3}, 0, 0);
+        const auto beforeNativeLoad = fpRequests.load();
+        NativeWorldItems::MissionRestarted(actor);
+        const auto nativeLoadCount = NativeWorldItems::restarts;
+        callback();
+        callback();
+        Check(Stack()[0] == 1 && fpRequests == beforeNativeLoad + 1 &&
+                  NativeWorldItems::restarts == nativeLoadCount,
+              "native load invalidates reused camera lease even with a nonempty camera stack");
         reset();
         ownedFirstPerson = 0;
         ownedStackValid = false;

@@ -192,30 +192,33 @@ Tracking HeadPose() {
     auto* frames = mapping.load();
     if (!frames || !Ready())
         return sample;
-    const LONG before = Read(frames->trackingSequence);
-    if (before & 1)
+    // Rendering can read between two consecutive compositor publications.
+    // Retry a torn snapshot before relinquishing the tracked camera and arms.
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        const LONG before = Read(frames->trackingSequence);
+        if (before & 1)
+            continue;
+        const DWORD tick = static_cast<DWORD>(Read(frames->trackingTick));
+        sample.tick = tick;
+        std::memcpy(sample.orientation, frames->trackingOrientation, 4 * sizeof(float));
+        std::memcpy(sample.position, frames->trackingPosition, 3 * sizeof(float));
+        MemoryBarrier();
+        if (before != Read(frames->trackingSequence))
+            continue;
+        if (!tick || GetTickCount() - tick > 250)
+            return Tracking{};
+        double squared = 0;
+        for (float v : sample.orientation)
+            squared += double(v) * v;
+        if (!std::isfinite(squared) || squared < 0.9 || squared > 1.1)
+            return Tracking{};
+        for (float v : sample.position)
+            if (!std::isfinite(v))
+                return Tracking{};
+        sample.valid = true;
         return sample;
-    const DWORD tick = static_cast<DWORD>(Read(frames->trackingTick));
-    if (!tick || GetTickCount() - tick > 250)
-        return sample;
-    sample.tick = tick;
-    std::memcpy(sample.orientation, frames->trackingOrientation, 4 * sizeof(float));
-    std::memcpy(sample.position, frames->trackingPosition, 3 * sizeof(float));
-    MemoryBarrier();
-    if (before != Read(frames->trackingSequence))
-        return Tracking{};
-    double squared = 0;
-    for (float v : sample.orientation)
-        squared += double(v) * v;
-    if (!std::isfinite(squared) || squared < 0.9 || squared > 1.1)
-        return sample;
-    for (float v : sample.position)
-        if (!std::isfinite(v)) {
-            sample.valid = false;
-            return sample;
-        }
-    sample.valid = true;
-    return sample;
+    }
+    return Tracking{};
 }
 void RequestRecenter() {
     if (auto* frames = mapping.load())

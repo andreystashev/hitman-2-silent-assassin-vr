@@ -1,16 +1,18 @@
-# Alpha 3 (0.1.0.3)
+# Alpha 4 (0.1.0.4)
 
-## Changes since Alpha 2 RC1
+## Changes since Alpha 3
 
-- Physical reloads now use detachable magazines, individual shells and revolver rounds. Live shells stay in unfired barrels. Restarting a mission refreshes magazine models.
-- A duplicate firearm can supply the first rounds of a new ammunition type. Two holstered rifles stay in place when both hands contribute spare magazines.
-- Improved two-handed support, scope transitions, hand alignment and first-person camera recovery after scripted actions and body dragging.
-- Extended the Direct3D draw list for dense views such as the church tower in Kirov Park. Both submission paths use the additional capacity.
-- Added the Original (Windows Graphics Capture) launch helper to the installer. The settings window also offers Original, DXVK, OpenGL and On12.
-- The launcher, both VR hosts, game module, tests and installer sources are now available under MIT. Third-party licenses are included.
+- Optimized weapon and item handling using findings from the [Hitman 2 decompilation project](https://github.com/Darithos/hitman2-decomp). Reduced native geometry, inventory and attachment processing overhead.
+- Scoped rifle and binocular views now use GPU-backed frame transfer on supported rendering paths, reducing CPU readback overhead.
+- Move and sprint with the left stick while using scopes or binoculars. Movement continues when leaving the optical view, and releasing Grip drops the held item.
+- Refined optical tool grips, attachment rendering and handling of native actions.
+
+## Known limitations
+
+The weapon and item optimizations may have changed grip alignment on some models and the behavior of certain item interactions. Some items or scripted uses may behave differently from Alpha 3. Not all item-use cases, missions or equipment combinations have been tested in this release.
 
 ## Installing
 
-Use the **Setup.exe** asset with a supported Steam or GOG installation. Close the launcher, game and VR host before updating. Existing settings are preserved. A fresh install starts with Auto, Original and physical reloads enabled. Cheats and mission selection are off.
+Use the **Setup.exe** asset with your own supported Steam or GOG copy. Close the game, launcher and VR host before updating. Existing settings are preserved. A fresh installation starts with Auto, Original and physical reloads enabled.
 
-The **Source.zip** asset is for developers. See **SHA256SUMS.txt** for the installer and source archive checksums. This is a preview release. Performance and compatibility vary by headset, runtime and GPU.
+The **Source.zip** asset contains the MIT-licensed mod source, build tools and tests. See **SHA256SUMS.txt** for the checksums.

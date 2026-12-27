@@ -143,6 +143,7 @@ struct Producer {
         normalizeXrgb = nullptr;
         Invalidate();
     }
+    DWORD generationStarted = 0;
     bool HostReady() const {
         return shared && Atomic(shared->consumerEnabled) && Atomic(shared->consumerPid) &&
                GetTickCount() - DWORD(Atomic(shared->consumerTick)) < 1000 && !Atomic(shared->cpuRequested);
@@ -302,6 +303,7 @@ struct Producer {
         }
         MemoryBarrier();
         InterlockedIncrement(&shared->headerSequence);
+        generationStarted = GetTickCount();
         reason = "waiting_for_gpu_generation_ack";
         return true;
     }
@@ -353,6 +355,10 @@ struct Producer {
         }
         if (Atomic(shared->acceptedGeneration) != LONG(generation)) {
             reason = "waiting_for_gpu_generation_ack";
+            // The panel-capable consumer can retain its previous image while it
+            // opens the new shared resource, avoiding a synchronization on startup.
+            if (PanelKind(meta.poseValid) && GetTickCount() - generationStarted < 250)
+                return PublishResult::Busy;
             return PublishResult::Fallback;
         }
         auto& g = *active;

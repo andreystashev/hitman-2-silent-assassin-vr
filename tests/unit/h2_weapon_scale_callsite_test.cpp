@@ -60,7 +60,10 @@ namespace NativeWorldItems {
 unsigned SupplyGripMask() {
     return 0;
 }
-bool ReadHeldAmmo(unsigned, HeldAmmo&) {
+unsigned HeldVisualPropMask() {
+    return 0;
+}
+bool ReadHeldVisualProp(unsigned, HeldVisualProp&) {
     return false;
 }
 } // namespace NativeWorldItems

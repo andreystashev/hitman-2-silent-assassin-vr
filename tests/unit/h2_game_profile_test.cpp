@@ -1,5 +1,6 @@
 #include "shared/h2_exe_profile.hpp"
 #include "game/player/h2_hand_layout.hpp"
+#include "game/interaction/h2_inventory_access.hpp"
 #include "game/ui/h2_ui_data.hpp"
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,22 @@ void Helpers(const char* hash) {
     constexpr std::uintptr_t image = 0x400000, player = 0x10000, map = 0x20000;
     Memory memory;
     const auto reader = [&](auto address, auto& value) { return memory.Read(address, value); };
+    const auto inventoryProfile = H2InventoryAccess::CurrentProfile();
+    constexpr std::uintptr_t inventory = 0x30000;
+    memory.Put(player + H2InventoryAccess::inventoryOffset, inventory);
+    memory.Put(inventory, image + inventoryProfile.inventoryTable);
+    memory.Put(inventory + H2InventoryAccess::listOffset, image + inventoryProfile.listTable);
+    memory.Put(player + H2InventoryAccess::messageOffset, std::uint16_t(87));
+    memory.Put(image + inventoryProfile.listMessage, std::uint16_t(87));
+    Check(H2InventoryAccess::Borrow(image, inventoryProfile, player, reader) ==
+              inventory + H2InventoryAccess::listOffset,
+          "verified profile reads the original embedded inventory list");
+    memory.Put(player + H2InventoryAccess::messageOffset, std::uint16_t(88));
+    Check(!H2InventoryAccess::Borrow(image, inventoryProfile, player, reader),
+          "a different registered message requires the stock lookup");
+    memory.Put(inventory + H2InventoryAccess::listOffset, std::uintptr_t(0));
+    Check(!H2InventoryAccess::List(image, inventoryProfile, player, reader),
+          "invalid embedded list vtable rejected");
     for (unsigned side = 0; side < 2; ++side) {
         const auto hand = player + (side ? 0x374u : 0x30cu);
         memory.Put(hand, static_cast<std::uint32_t>(image + Rva(0x24adec)));
@@ -114,6 +131,8 @@ int main(int argc, char** argv) {
     Check(Rva(0x16d490) == 0x16c250 && Rva(0x11a920) == 0x118f20,
           "weapon type and uniform are separate Steam queries");
     Check(Rva(0x73470) == 0x711e0, "folded getter uses its explicit mapping");
+    Check(Rva(0x742f0) == 0x729e0 && Rva(0x76f80) == 0x75650,
+          "native item template and chamber setter have independent Steam mappings");
     Helpers(LegacySha256);
     Helpers(SteamSha256);
     if (argc > 2) {
@@ -129,6 +148,19 @@ int main(int argc, char** argv) {
             Check(Matches(entry.legacy, bytes.data() + entry.steam, oldSignature, PrefixBytes),
                   "profile prefix matches independently read Steam analysis bytes");
         }
+        const auto actual = [&](std::uintptr_t address, auto& value) {
+            constexpr std::uintptr_t image = 0x400000;
+            if (address < image || address - image > bytes.size() ||
+                sizeof(value) > bytes.size() - (address - image))
+                return false;
+            std::memcpy(&value, bytes.data() + (address - image), sizeof(value));
+            return true;
+        };
+        const auto inventoryProfile = H2InventoryAccess::CurrentProfile();
+        Check(H2InventoryAccess::VerifyList(0x400000, inventoryProfile, actual),
+              "original Steam command returns the same embedded list");
+        Check(H2InventoryAccess::VerifyDerived(0x400000, inventoryProfile, actual),
+              "original Steam class traversal signature verified");
     }
     InitializeFromHash(LegacySha256);
     std::printf("Hitman 2 executable profiles: %u checks passed; both builds, explicit mappings, rejection "

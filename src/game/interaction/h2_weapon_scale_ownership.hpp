@@ -1,5 +1,6 @@
 #pragma once
 #include "shared/h2_exe_profile.hpp"
+#include "game/h2_geometry_layout.hpp"
 #include "h2_weapon_scale_math.hpp"
 #include <array>
 #include <cstdint>
@@ -33,10 +34,15 @@ template <class Read> bool Local(std::uintptr_t node, std::uintptr_t root, Read 
             if (seen[i] == node)
                 return false;
         seen[n++] = node;
+        H2GeometryLayout::TransformNode transform{};
         CameraPose local;
         std::uintptr_t parent = 0, again = 0;
-        if (!read(node, local) || !H2WeaponScaleMath::ValidBasis(local.basis) ||
-            !H2WeaponScaleMath::Bounded(local.position) || !read(node + 0x50, parent) ||
+        if (read(node, transform)) {
+            local = transform.local;
+            parent = transform.parent;
+        } else if (!read(node, local) || !read(node + 0x50, parent))
+            return false;
+        if (!H2WeaponScaleMath::ValidBasis(local.basis) || !H2WeaponScaleMath::Bounded(local.position) ||
             !read(node + 0x50, again) || parent != again)
             return false;
         result.position = Add(H2WeaponScaleMath::Transform(local.basis, result.position), local.position);
@@ -58,15 +64,61 @@ inline bool NativeMarker(const CameraPose& raw, Vec3& marker) {
     marker = raw.position;
     return true;
 }
+// Copy the verified native records in contiguous reads. The independent
+// owner/backlink checks still protect against a replaced or foreign node.
+template <class Read>
+bool GroupRoot(std::uintptr_t image, std::uintptr_t item, Read& read, std::uintptr_t& root,
+               std::uintptr_t& method) {
+    if (!image || !item)
+        return false;
+    H2GeometryLayout::ObjectHeader header{};
+    std::uintptr_t table = 0, owner = 0;
+    if (read(item, header)) {
+        table = header.table;
+        root = header.base;
+    } else if (!read(item, table) || !read(item + 8, root))
+        return false;
+    return read(table + 0x240, method) && method == image + H2ExeProfile::Rva(0x410E0) && root &&
+           read(root + 0x54, owner) && owner == item;
+}
+struct OwnedChild {
+    std::uintptr_t entity = 0, next = 0, table = 0;
+    bool headerRead = false;
+};
+template <class Read> bool Child(std::uintptr_t node, Read& read, OwnedChild& child) {
+    H2GeometryLayout::ChildLinks links{};
+    if (read(node + 0x54, links)) {
+        child.entity = links.owner;
+        child.next = links.next;
+    } else if (!read(node + 0x54, child.entity) || !read(node + 0x60, child.next))
+        return false;
+    if (!child.entity)
+        return false;
+    H2GeometryLayout::ObjectHeader header{};
+    std::uintptr_t base = 0, check = 0;
+    child.headerRead = read(child.entity, header);
+    if (child.headerRead) {
+        base = header.base;
+        child.table = header.table;
+    } else if (!read(child.entity + 8, base))
+        return false;
+    return base == node && read(node + 0x54, check) && check == child.entity;
+}
+template <class Read>
+bool ChildGroup(OwnedChild& child, Read& read, std::uintptr_t method, std::uintptr_t& first) {
+    std::uintptr_t childMethod = 0;
+    if ((!child.headerRead && !read(child.entity, child.table)) || !read(child.table + 0x240, childMethod))
+        return false;
+    return childMethod != method || read(child.entity + 0x50, first);
+}
 // Exactly the H2 child-list layout of EXE+410E0; bounded even for cycles,
 // missing metadata, unsupported containers or models with unnamed nodes.
 template <class Read>
 bool Contains(std::uintptr_t image, std::uintptr_t item, std::uintptr_t wanted, Read read) {
-    if (!image || !item || !wanted)
+    if (!wanted)
         return false;
-    std::uintptr_t table = 0, method = 0, root = 0, owner = 0;
-    if (!read(item, table) || !read(table + 0x240, method) || method != image + H2ExeProfile::Rva(0x410E0) ||
-        !read(item + 8, root) || !root || !read(root + 0x54, owner) || owner != item)
+    std::uintptr_t method = 0, root = 0;
+    if (!GroupRoot(image, item, read, root, method))
         return false;
     if (root == wanted)
         return true;
@@ -90,28 +142,23 @@ bool Contains(std::uintptr_t image, std::uintptr_t item, std::uintptr_t wanted, 
         if (visited == seen.size())
             return false;
         seen[visited++] = current.node;
-        std::uintptr_t entity = 0, next = 0, base = 0, check = 0, entityTable = 0, childMethod = 0, child = 0;
-        if (!read(current.node + 0x54, entity) || !entity || !read(current.node + 0x60, next) ||
-            !read(entity + 8, base) || base != current.node || !read(current.node + 0x54, check) ||
-            check != entity)
+        OwnedChild link;
+        if (!Child(current.node, read, link))
             return false;
         if (current.node == wanted)
             return true;
-        if (next) {
+        if (link.next) {
             if (queued == queue.size())
                 return false;
-            queue[queued++] = {next, current.depth};
+            queue[queued++] = {link.next, current.depth};
         }
-        if (!read(entity, entityTable) || !read(entityTable + 0x240, childMethod))
+        std::uintptr_t child = 0;
+        if (!ChildGroup(link, read, method, child))
             return false;
-        if (childMethod == method) {
-            if (!read(entity + 0x50, child))
+        if (child) {
+            if (current.depth >= 4 || queued == queue.size())
                 return false;
-            if (child) {
-                if (current.depth >= 4 || queued == queue.size())
-                    return false;
-                queue[queued++] = {child, current.depth + 1};
-            }
+            queue[queued++] = {child, current.depth + 1};
         }
     }
     return false;
@@ -122,10 +169,8 @@ template <class Read>
 bool Enumerate(std::uintptr_t image, std::uintptr_t item, Read read, std::array<std::uintptr_t, 65>& bases,
                unsigned& count) {
     count = 0;
-    std::uintptr_t table = 0, method = 0, root = 0, owner = 0, first = 0;
-    if (!image || !item || !read(item, table) || !read(table + 0x240, method) ||
-        method != image + H2ExeProfile::Rva(0x410E0) || !read(item + 8, root) || !root ||
-        !read(root + 0x54, owner) || owner != item || !read(item + 0x50, first))
+    std::uintptr_t method = 0, root = 0, first = 0;
+    if (!GroupRoot(image, item, read, root, method) || !read(item + 0x50, first))
         return false;
     std::array<std::uintptr_t, 65> result{};
     result[0] = root;
@@ -147,25 +192,20 @@ bool Enumerate(std::uintptr_t image, std::uintptr_t item, Read read, std::array<
         if (visited == seen.size() || found == result.size())
             return false;
         seen[visited++] = current.node;
-        std::uintptr_t entity = 0, next = 0, base = 0, check = 0, entityTable = 0, childMethod = 0, child = 0;
-        if (!read(current.node + 0x54, entity) || !entity || !read(current.node + 0x60, next) ||
-            !read(entity + 8, base) || base != current.node || !read(current.node + 0x54, check) ||
-            check != entity || !read(entity, entityTable) || !read(entityTable + 0x240, childMethod))
+        OwnedChild link;
+        std::uintptr_t child = 0;
+        if (!Child(current.node, read, link) || !ChildGroup(link, read, method, child))
             return false;
         result[found++] = current.node;
-        if (next) {
+        if (link.next) {
             if (queued == queue.size())
                 return false;
-            queue[queued++] = {next, current.depth};
+            queue[queued++] = {link.next, current.depth};
         }
-        if (childMethod == method) {
-            if (!read(entity + 0x50, child))
+        if (child) {
+            if (current.depth >= 4 || queued == queue.size())
                 return false;
-            if (child) {
-                if (current.depth >= 4 || queued == queue.size())
-                    return false;
-                queue[queued++] = {child, current.depth + 1};
-            }
+            queue[queued++] = {child, current.depth + 1};
         }
     }
     std::uintptr_t again = 0;
@@ -176,6 +216,34 @@ bool Enumerate(std::uintptr_t image, std::uintptr_t item, Read read, std::array<
     return true;
 }
 
+// The primitive's back-reference and authored mesh bounds share one
+// contiguous resource range. Resolve the back-reference before using bounds.
+struct MeshBoundsBlock {
+    Vec3 bounds[2];
+    unsigned char other[0x18];
+    std::uint32_t header;
+};
+static_assert(offsetof(MeshBoundsBlock, header) == 0x30 && sizeof(MeshBoundsBlock) == 0x34,
+              "H2 mesh bounds layout");
+template <class Read>
+bool MeshBounds(std::uintptr_t resources, std::uint32_t mesh, Read& read, Vec3 (&bounds)[2]) {
+    if (!resources || mesh < 0x3c || resources > UINTPTR_MAX - mesh || resources + mesh > UINTPTR_MAX - 0x1b)
+        return false;
+    MeshBoundsBlock block{};
+    if (read(resources + mesh - 0x18, block)) {
+        if (block.header != mesh - 0x3c)
+            return false;
+        bounds[0] = block.bounds[0];
+        bounds[1] = block.bounds[1];
+    } else {
+        std::uint32_t header = 0;
+        if (!read(resources + mesh + 0x18, header) || header != mesh - 0x3c ||
+            !read(resources + header + 0x24, bounds))
+            return false;
+    }
+    return Finite(bounds[0]) && Finite(bounds[1]);
+}
+
 template <class Read>
 bool ModelBounds(const std::array<std::uintptr_t, 65>& bases, unsigned count, std::uintptr_t resources,
                  float units, Read read, Vec3& low, Vec3& high) {
@@ -184,12 +252,11 @@ bool ModelBounds(const std::array<std::uintptr_t, 65>& bases, unsigned count, st
     Vec3 minimum{20.f * units, 20.f * units, 20.f * units}, maximum = Scale(minimum, -1.f);
     bool found = false;
     for (unsigned i = 0; i < count; ++i) {
-        std::uint32_t mesh = 0, header = 0;
+        std::uint32_t mesh = 0;
         Vec3 bounds[2];
         CameraPose local;
-        if (!read(bases[i] + 0x68, mesh) || mesh < 0x3c || !read(resources + mesh + 0x18, header) ||
-            header != mesh - 0x3c || !read(resources + header + 0x24, bounds) || !Finite(bounds[0]) ||
-            !Finite(bounds[1]) || !Local(bases[i], bases[0], read, local))
+        if (!read(bases[i] + 0x68, mesh) || !MeshBounds(resources, mesh, read, bounds) ||
+            !Local(bases[i], bases[0], read, local))
             continue;
         const auto span = Subtract(bounds[0], bounds[1]);
         if (span.x < 0 || span.y < 0 || span.z < 0 || Dot(span, span) > 3.24f * units * units ||

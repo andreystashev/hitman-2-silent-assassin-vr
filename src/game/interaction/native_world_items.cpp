@@ -5,15 +5,18 @@
 #include "game/player/h2_hand_layout.hpp"
 #include "game/player/native_camera.hpp"
 #include "h2_item_motion.hpp"
+#include "h2_inventory_access.hpp"
 #include "h2_weapon_sight.hpp"
 #include "game/vr_bridge.hpp"
 #include "h2_truck_bed.hpp"
 #include "h2_pair_equip_guard.hpp"
-#include "game/player/h2_skeleton.hpp"
+#include "game/player/h2_skeleton_reader.hpp"
 #include "h2_weapon_scale_ownership.hpp"
 #include "game/player/native_body.hpp"
 #include "native_grip.hpp"
 #include "game/player/native_hands.hpp"
+#include "game/player/native_hands_math.hpp"
+#include "native_optic.hpp"
 #include "game/player/native_rig_math.hpp"
 #include "native_melee.hpp"
 #include "native_reload_audio.hpp"
@@ -49,6 +52,14 @@ std::uintptr_t image = 0, playerOwner = 0, sceneOwner = 0;
 float units = 100.f;
 bool installed = false;
 NativeWorldItems::Log diagnostic = nullptr;
+H2InventoryAccess::Profile inventoryProfile;
+bool nativeInventoryList = false, nativeDerivedFrom = false;
+std::atomic<std::uint32_t> directInventoryReads{0}, messageInventoryReads{0};
+std::atomic<std::uint32_t> missionGeneration{0};
+using HeroLoad = bool(__thiscall*)(void*, void*);
+using HeroInit = void(__thiscall*)(void*);
+HeroLoad originalHeroLoad = nullptr;
+HeroInit originalHeroInit = nullptr;
 using SetCollisionFlags = void(__thiscall*)(void*, unsigned, unsigned);
 SetCollisionFlags setCollisionFlags = nullptr;
 struct LevelBoundary {
@@ -56,16 +67,26 @@ struct LevelBoundary {
 };
 std::array<LevelBoundary, 128> levelBoundaries{};
 unsigned levelBoundaryCount = 0;
-struct Item {
-    std::uint32_t reference = 0;
-    std::uintptr_t object = 0;
-};
+using Item = H2ItemMotion::EntityReference;
+std::vector<Item> pickupIndex;
+std::atomic<std::uint32_t> worldRevision{1};
+std::uint32_t indexedRevision = 0;
+DWORD indexedAt = 0;
+std::atomic<std::uint32_t> indexedItems{0}, indexRebuilds{0}, pickupQueries{0};
+std::atomic<std::uint64_t> pickupQueryMicros{0};
+using WorldNext = void(__thiscall*)(void*, std::uintptr_t*);
+using AttachGeom = std::uintptr_t(__thiscall*)(void*, void*, bool, bool);
+using DetachGeom = std::uintptr_t(__thiscall*)(void*, void*, bool);
+WorldNext nativeWorldNext = nullptr;
+AttachGeom originalAttach = nullptr;
+DetachGeom originalDetach = nullptr;
+bool worldIndexHooks = false;
 struct Truck {
-    Item box;
+    Item box, vehicle;
     Vec3 extents{};
+    CameraPose localVolume{};
     H2TruckBed::Bed bed{};
-    DWORD movingAt = 0;
-    bool valid = false;
+    bool valid = false, modelVolume = false;
 };
 struct Cargo {
     Item item;
@@ -78,8 +99,7 @@ struct Transport {
     unsigned count = 0;
     std::array<Cargo, 32> cargo{};
     Truck* current = nullptr;
-    bool locked = false;
-    DWORD updated = 0;
+    DWORD updated = 0, discoveryAt = 0;
 } transport;
 struct ReleasedCollider {
     Item item;
@@ -147,6 +167,26 @@ struct Hand {
     CameraPose releasePose{};
 };
 Hand held[2];
+struct OpticMount {
+    Item item;
+    Vec3 center{};
+    bool mounted = false, binocular = false;
+};
+OpticMount opticMounts[2];
+struct OpticalGrip {
+    struct Hand {
+        Item item;
+        CameraPose releasePose{};
+        DWORD attemptedAt = 0;
+        bool released = false, posed = false;
+    } hand[2];
+    std::uintptr_t player = 0, scene = 0;
+    DWORD started = 0;
+    std::uint32_t recenter = 0;
+    CameraPose localHead{};
+    Quat reference{};
+    bool entered = false, anchored = false;
+} opticalGrip;
 bool captureStartingHands = false;
 bool checkStartingInventory = false;
 std::uint32_t startingHands[2]{};
@@ -189,7 +229,6 @@ std::array<Item, 512> sceneActors;
 std::array<DWORD, 512> lootObserved{};
 DWORD lootSweep = 0;
 unsigned sceneActorCount = 0;
-DWORD actorScan = 0;
 std::atomic<std::uint32_t> draggedBodies[2]{}, draggedLimbs[2]{}, bodyGrabs[2]{}, bodyReleases[2]{};
 std::atomic<std::uintptr_t> draggedActors[2]{};
 std::atomic<std::uintptr_t> shotgunShellGeometry{0}, shotgunShellScene{0};
@@ -219,7 +258,7 @@ std::atomic<std::uint32_t> publishedHolsters[2]{}, holsterStores[2]{}, holsterDr
 std::atomic<float> releaseSpeed[2]{};
 std::atomic<std::uint32_t> boundaryExclusions{0};
 struct PickupCandidate {
-    std::uintptr_t object = 0;
+    Item item;
     Vec3 position{};
     float score = INFINITY;
 };
@@ -228,6 +267,7 @@ SRWLOCK pickupLock = SRWLOCK_INIT;
 std::uintptr_t pickupPlayer = 0;
 DWORD pickupTick = 0;
 NativeWorldItems::PickupCaption pickupCaptions[2];
+std::uint32_t pickupCaptionRefs[2]{};
 DWORD pickupCaptionSince[2]{};
 struct PickupShape {
     Vec3 low{}, high{};
@@ -769,8 +809,16 @@ void RememberActor(std::uintptr_t db, std::uintptr_t actor, std::uintptr_t table
     const auto end = sceneActors.begin() + sceneActorCount;
     auto slot =
         std::find_if(sceneActors.begin(), end, [actor](const Item& item) { return item.object == actor; });
-    if (slot != end)
+    if (slot != end) {
+        if (Resolve(db, slot->reference) == actor)
+            return;
+        const auto reference = Reference(db, actor);
+        if (reference) {
+            lootObserved[slot - sceneActors.begin()] = 0;
+            *slot = {reference, actor};
+        }
         return;
+    }
     const auto reference = Reference(db, actor);
     if (!reference)
         return;
@@ -1068,6 +1116,27 @@ bool ItemMethods(std::uintptr_t table) {
            Method(table, 0xE8, findComponent) && Method(table, 0x138, removeComponent) &&
            (Method(table, 0x2AC, weaponState) || Method(table, 0x2AC, itemState));
 }
+// A synchronous inventory walk can contain many instances of the same
+// native class. Verify its methods once for that walk, with no lasting cache.
+struct InventoryClasses {
+    struct Entry {
+        std::uintptr_t table = 0;
+        bool valid = false;
+    };
+    std::array<Entry, 16> entries{};
+    unsigned count = 0;
+    bool Accept(std::uintptr_t table) {
+        const auto end = entries.begin() + count;
+        const auto found =
+            std::find_if(entries.begin(), end, [table](const auto& entry) { return entry.table == table; });
+        if (found != end)
+            return found->valid;
+        const bool valid = ItemMethods(table);
+        if (count < entries.size())
+            entries[count++] = {table, valid};
+        return valid;
+    }
+};
 bool ItemState(std::uintptr_t item, std::uintptr_t table, unsigned state) {
     using F = bool(__thiscall*)(void*, unsigned, void*);
     const auto entry = Method(table, 0x2AC, weaponState) ? weaponState : itemState;
@@ -1137,26 +1206,50 @@ unsigned HandCount(std::uintptr_t db, std::uintptr_t object, bool allowPaired = 
     return hands;
 }
 using H2WeaponSight::StorageSize;
-StorageSize ItemSize(std::uintptr_t db, Item item, std::uint32_t& model) {
+struct StorageModel {
+    std::uintptr_t type = 0;
+    StorageSize size = StorageSize::Unknown;
+    std::array<char, 64> name{};
+    bool named = false;
+};
+StorageModel DescribeStorage(std::uintptr_t db, std::uint32_t model, bool needName) {
+    StorageModel description;
     std::uintptr_t table = 0;
     unsigned size = 0;
-    if (!Read(item.object + 0x60, model) || !model)
-        return StorageSize::Unknown;
     const auto type = Resolve(db, model);
     constexpr unsigned char sizeGetter[] = {0x8b, 0x41, 0x60, 0xc3};
     if (!Read(type, table) || !Method(table, 0x2E4, 0x73470) ||
         !MatchBytes(CodeMethod(table, 0x2EC), sizeGetter) || !Read(type + 0x60, size) || size > 1)
-        return StorageSize::Unknown;
+        return description;
+    description.type = type;
+    if (size || needName) {
+        std::uintptr_t text = 0;
+        description.named = Read(type + 4, text) && Read(text, description.name) &&
+                            std::memchr(description.name.data(), 0, description.name.size());
+    }
     // ZItemTemplate::GetSize selects gun/knife holstering or visible carry
     // in the stock ZHitman2 equip path. It includes melee weapons and SMGs.
-    if (!size)
-        return StorageSize::Small;
-    std::array<char, 64> name{};
-    std::uintptr_t text = 0;
-    const bool named = Read(type + 4, text) && Read(text, name) && std::memchr(name.data(), 0, name.size());
-    return UsesLargeShoulder(true, named ? std::string_view(name.data()) : std::string_view{})
-               ? StorageSize::Large
-               : StorageSize::Small;
+    description.size =
+        UsesLargeShoulder(size != 0,
+                          description.named ? std::string_view(description.name.data()) : std::string_view{})
+            ? StorageSize::Large
+            : StorageSize::Small;
+    return description;
+}
+StorageSize ItemSize(std::uintptr_t db, Item item, std::uint32_t& model) {
+    if (!Read(item.object + 0x60, model) || !model)
+        return StorageSize::Unknown;
+    return DescribeStorage(db, model, false).size;
+}
+bool OwnedWeaponClass(std::uintptr_t item) {
+    std::uintptr_t table = 0;
+    if (nativeDerivedFrom && Read(item, table) &&
+        CodeMethod(table, 0x1cc) == image + inventoryProfile.derivedFrom) {
+        using IsDerived = bool(__thiscall*)(void*, unsigned);
+        return reinterpret_cast<IsDerived>(image + inventoryProfile.derivedFrom)(
+            reinterpret_cast<void*>(item), 0x1007d2);
+    }
+    return NativeWeaponMath::WeaponClass(item, reader);
 }
 bool SingleHand(std::uintptr_t db, std::uintptr_t object) {
     return HandCount(db, object) == 1;
@@ -1167,10 +1260,12 @@ bool FitsHands(std::uintptr_t db, std::uintptr_t object, bool otherHandFree, boo
     // independently equipped firearm has one native reference and one owner slot.
     return count == 1 || (count == 2 && NativeWeaponMath::WeaponClass(object, reader));
 }
-bool Owned(std::uintptr_t db, std::uintptr_t player, Item item, std::uintptr_t& table) {
+bool Owned(std::uintptr_t db, std::uintptr_t player, Item item, std::uintptr_t& table,
+           InventoryClasses* classes = nullptr) {
     std::uint32_t owner = 0;
     return item.reference && Resolve(db, item.reference) == item.object && Read(item.object, table) &&
-           ItemMethods(table) && Read(item.object + 0x64, owner) && Resolve(db, owner) == player;
+           (classes ? classes->Accept(table) : ItemMethods(table)) && Read(item.object + 0x64, owner) &&
+           Resolve(db, owner) == player;
 }
 template <class Visit> bool VisitReferences(std::uintptr_t list, Visit visit) {
     std::uintptr_t listTable = 0;
@@ -1196,16 +1291,23 @@ template <class Visit> bool VisitReferences(std::uintptr_t list, Visit visit) {
 }
 template <class Visit>
 bool VisitOwnedItems(std::uintptr_t db, std::uintptr_t owner, std::uintptr_t list, Visit visit) {
+    InventoryClasses classes;
     return VisitReferences(list, [&](std::uint32_t reference) {
         const Item item{reference, Resolve(db, reference)};
         std::uintptr_t table = 0;
-        return !Owned(db, owner, item, table) || visit(item);
+        return !Owned(db, owner, item, table, &classes) || visit(item);
     });
 }
 template <class Visit> bool VisitInventory(std::uintptr_t db, std::uintptr_t player, Visit visit) {
     std::uintptr_t table = 0, list = 0;
     std::uint16_t message = 0;
-    if (!Read(player, table) || table != Address(playerTable) || !Read(player + 0xFAA, message) || !message)
+    if (!Read(player, table) || table != Address(playerTable))
+        return false;
+    if (nativeInventoryList && (list = H2InventoryAccess::Borrow(image, inventoryProfile, player, reader))) {
+        ++directInventoryReads;
+        return VisitOwnedItems(db, player, list, visit);
+    }
+    if (!Read(player + 0xFAA, message) || !message)
         return false;
     const auto dispatch = CodeMethod(table, 0x120);
     if (!dispatch)
@@ -1217,6 +1319,7 @@ template <class Visit> bool VisitInventory(std::uintptr_t db, std::uintptr_t pla
     struct Payload {
         std::uintptr_t list, unused, sender;
     } data{0, 0, player};
+    ++messageInventoryReads;
     reinterpret_cast<Dispatch>(dispatch)(receiver, receiver, message, &data);
     list = data.list;
     return VisitOwnedItems(db, player, list, visit);
@@ -1348,11 +1451,15 @@ void Sight(bool disguise, unsigned stock, unsigned result, unsigned ref, const c
                   where);
     diagnostic(line);
 }
-void Begin() {
+void Clear() {
     queries[0] = queries[1] = {};
     releases = {};
     lastCheck = 0;
     previous.clear();
+    current.clear();
+}
+void Begin() {
+    Clear();
     if (!diagnostic)
         return;
     char line[192]{};
@@ -1394,8 +1501,8 @@ bool Collect(std::uintptr_t db, std::uintptr_t player, std::uintptr_t allowed, H
     if (entering &&
         (player != NativeCamera::GameplayPlayer() || !Read(root, table) || table != Address(0x245888)))
         return false;
-    // Borrowing the inventory sends a synchronous game message. A nested
-    // script query must use stock results until the outer read finishes.
+    // The verified inventory list can be inspected directly. Keep the
+    // recursion guard for the native message fallback and script callbacks.
     reading = true;
     bool valid = true;
     const auto permits = [&](std::uintptr_t model) {
@@ -1410,11 +1517,15 @@ bool Collect(std::uintptr_t db, std::uintptr_t player, std::uintptr_t allowed, H
     };
     const auto inspect = [&](Item item, unsigned side, bool preview) {
         const bool hand = side < 2;
-        std::uint32_t state = 0, model = 0, flags = 0;
-        if (!Read(item.object + 0x5c, state)) {
+        struct ItemFields {
+            std::uint32_t state, model;
+        } fields{};
+        std::uint32_t flags = 0;
+        if (!Read(item.object + 0x5c, fields)) {
             valid = false;
             return;
         }
+        const auto state = fields.state;
         if (snapshot)
             ItemJournal::current.push_back({item,
                                             preview ? "wheel-preview"
@@ -1424,24 +1535,23 @@ bool Collect(std::uintptr_t db, std::uintptr_t player, std::uintptr_t allowed, H
         const bool stored = preview || state == 1 || state == 2;
         if (!hand && !stored)
             return;
-        const auto size = ItemSize(db, item, model);
+        if (hand && !OwnedWeaponClass(item.object))
+            return;
+        const auto model = DescribeStorage(db, fields.model, hand);
+        const auto size = model.size;
         if (!hand && size == StorageSize::Small)
             return;
-        if (!H2WeaponSight::VisibleCandidate(NativeWeaponMath::WeaponClass(item.object, reader), hand, size))
+        if (!hand && !OwnedWeaponClass(item.object))
             return;
         if (size == StorageSize::Unknown) {
             valid = false;
             return;
         }
-        const auto type = Resolve(db, model);
-        std::uintptr_t name = 0;
-        std::array<char, 64> text{};
-        if (!type || !Read(item.object + 0x14, flags) || !Read(type + 4, name) || !Read(name, text) ||
-            !std::memchr(text.data(), 0, text.size())) {
+        if (!model.type || !model.named || !Read(item.object + 0x14, flags)) {
             valid = false;
             return;
         }
-        const auto kind = (flags & 0x800) ? 0u : H2WeaponSight::Category(text.data());
+        const auto kind = (flags & 0x800) ? 0u : H2WeaponSight::Category(model.name.data());
         const bool starting = entering || checkStartingInventory || captureStartingHands ||
                               startingHands[0] == item.reference || startingHands[1] == item.reference;
         const bool tracked = !entering && (held[0].item.reference == item.reference ||
@@ -1451,7 +1561,7 @@ bool Collect(std::uintptr_t db, std::uintptr_t player, std::uintptr_t allowed, H
             ItemJournal::current.back().visible =
                 kind && (!(stored || pending) || size == StorageSize::Large);
         const auto previous = sight;
-        sight.Include(hand, stored || pending, size == StorageSize::Large, kind, type, permits);
+        sight.Include(hand, stored || pending, size == StorageSize::Large, kind, model.type, permits);
         if (source &&
             (allowed ? previous.permitted && !sight.permitted : sight.category > previous.category)) {
             source->ref = item.reference;
@@ -1756,25 +1866,33 @@ void RefreshShoulders(std::uintptr_t db, std::uintptr_t player, const H2HandLayo
 bool DropStored(std::uintptr_t db, std::uintptr_t player, unsigned slot, Item item, const CameraPose& wrist,
                 DWORD now);
 void ScanLevelBoundaries(std::uintptr_t root);
-void ChangeScene(std::uintptr_t player, std::uintptr_t root) {
-    const auto db = Database();
-    for (unsigned side = 0; side < 2; ++side)
-        ReleaseBody(db, side);
-    playerOwner = player;
-    sceneOwner = root;
+void ClearSceneState() {
+    // Only private state is discarded here. A load may have already reused
+    // the engine's entity references, addresses and physics components.
+    playerOwner = sceneOwner = 0;
+    opticalGrip = {};
+    opticMounts[0] = opticMounts[1] = {};
     ItemJournal::level[0] = 0;
+    ItemJournal::Clear();
     pickupRowCount = 0;
+    pickupIndex.clear();
+    indexedRevision = 0;
+    indexedAt = 0;
+    indexedItems = 0;
     poisonDrops = {};
+    poisonDropCursor = 0;
+    releaseTraces = {};
     checkStartingInventory = true;
     captureStartingHands = true;
     startingHands[0] = startingHands[1] = 0;
     ++shoulderRevision;
     sceneActorCount = 0;
-    actorScan = 0;
     lootObserved.fill(0);
     lootSweep = 0;
-    ScanLevelBoundaries(root);
-    ItemJournal::Begin();
+    transport = {};
+    levelBoundaryCount = 0;
+    shotgunShellGeometry = shotgunShellScene = machineGunAmmoGeometry = 0;
+    inventoryRequest = {};
     releasedColliders = {};
     releaseColliderCursor = 0;
     releasedBodyColliders = {};
@@ -1784,9 +1902,35 @@ void ChangeScene(std::uintptr_t player, std::uintptr_t root) {
         pendingReleases[side] = {};
         shoulders[side].clear();
         PublishShoulder(side);
+        bodyHolds[side] = {};
+        PublishBodyContact(side, {});
+        draggedActors[side] = 0;
+        draggedBodies[side] = 0;
+        draggedLimbs[side] = 0;
     }
     pickupHints[0] = pickupHints[1] = {};
-    pickupScan = 0;
+    pickupShapes[0] = pickupShapes[1] = {};
+    pickupFeet = std::numeric_limits<float>::quiet_NaN();
+    pickupAttempt = 0;
+    pickupScan = trackingAt = 0;
+    AcquireSRWLockExclusive(&pickupLock);
+    pickupPlayer = pickupTick = 0;
+    pickupCaptions[0] = pickupCaptions[1] = {};
+    pickupCaptionRefs[0] = pickupCaptionRefs[1] = 0;
+    pickupCaptionSince[0] = pickupCaptionSince[1] = 0;
+    ReleaseSRWLockExclusive(&pickupLock);
+}
+void ChangeScene(std::uintptr_t player, std::uintptr_t root) {
+    opticMounts[0] = opticMounts[1] = {};
+    const auto db = Database();
+    if (sceneOwner == root)
+        for (unsigned side = 0; side < 2; ++side)
+            ReleaseBody(db, side);
+    ClearSceneState();
+    playerOwner = player;
+    sceneOwner = root;
+    ScanLevelBoundaries(root);
+    ItemJournal::Begin();
 }
 Item StoredDuplicate(std::uintptr_t db, std::uintptr_t player, const H2HandLayout::Hand (&hands)[2],
                      Item donor, std::uint32_t model) {
@@ -2137,7 +2281,7 @@ float ReachableItem(std::uintptr_t db, std::uintptr_t object, const CameraPose& 
     return nearby < PickupMiss ? nearby : scoreFrom(wrist, floor);
 }
 
-template <class Visit> void VisitWorld(std::uintptr_t root, Visit visit) {
+template <class Visit> void VisitWorldManual(std::uintptr_t root, Visit visit) {
     constexpr unsigned maxVisits = 12288;
     struct GeometryLinks {
         std::uintptr_t parent, object, previousOrUnused, nextOrUnused, next;
@@ -2171,25 +2315,172 @@ template <class Visit> void VisitWorld(std::uintptr_t root, Visit visit) {
             node = sibling;
     }
 }
+template <class Visit> void VisitWorld(std::uintptr_t root, Visit visit) {
+    std::uintptr_t table = 0, method = 0, node = 0;
+    if (nativeWorldNext && Read(root, table) && Read(table + 0x54, method) &&
+        method == reinterpret_cast<std::uintptr_t>(nativeWorldNext) && Read(root + 0x50, node)) {
+        struct Header {
+            std::uintptr_t table, name, geometry, info;
+        };
+        struct Entry {
+            std::uintptr_t object, node, table;
+        };
+        std::vector<Entry> entries;
+        entries.reserve(4096);
+        bool valid = true;
+        for (unsigned count = 0; node && count < 65536; ++count) {
+            std::uintptr_t object = 0;
+            Header header{};
+            if (!Read(node + 0x54, object) || (object && (!Read(object, header) || !header.info))) {
+                valid = false;
+                break;
+            }
+            if (object && header.geometry == node && header.table)
+                entries.push_back({object, node, header.table});
+            const auto previous = node;
+            nativeWorldNext(reinterpret_cast<void*>(root), &node);
+            if (previous == node) {
+                valid = false;
+                break;
+            }
+        }
+        if (valid && !node) {
+            for (const auto& entry : entries)
+                visit(entry.object, entry.node, entry.table);
+            return;
+        }
+    }
+    VisitWorldManual(root, visit);
+}
+// Item/actor membership only changes when a relevant native geometry subtree
+// is linked or unlinked. Positions, ownership and visibility are read live.
+void InvalidateWorldIndex(std::uintptr_t node) {
+    std::uintptr_t object = 0, info = 0;
+    std::uint32_t type = 0;
+    if (!Read(node + 0x54, object) || !object)
+        return;
+    if (!Read(object + 0xc, info) || !Read(info + 0x23, type) || (type & 0x100000u) || Npc(object))
+        ++worldRevision;
+}
+std::uintptr_t __fastcall AttachWorldHook(void* group, void*, void* node, bool insert, bool notify) {
+    const auto result = originalAttach(group, node, insert, notify);
+    InvalidateWorldIndex(reinterpret_cast<std::uintptr_t>(node));
+    return result;
+}
+std::uintptr_t __fastcall DetachWorldHook(void* group, void*, void* node, bool notify) {
+    InvalidateWorldIndex(reinterpret_cast<std::uintptr_t>(node));
+    return originalDetach(group, node, notify);
+}
+bool InstallWorldIndex() {
+    const auto next = image + (H2ExeProfile::IsSteam() ? 0x3fcc0 : 0x41540);
+    const auto attach = image + (H2ExeProfile::IsSteam() ? 0x3e6c0 : 0x3ff30);
+    const auto detach = image + (H2ExeProfile::IsSteam() ? 0x3ea20 : 0x40290);
+    constexpr unsigned char iterator[] = {
+        0x8b, 0x41, 0x4c, 0x85, 0xc0, 0x8b, 0x54, 0x24, 4,    0x56, 0x75, 0x11, 0x8b, 2,    0x3b, 0x41,
+        8,    0x75, 0x0a, 0xc7, 2,    0,    0,    0,    0,    0x5e, 0xc2, 4,    0,    0x8b, 2,    0x8b,
+        0x70, 0x54, 0x85, 0xf6, 0x74, 8,    0x8b, 0x76, 0x0c, 0x8b, 0x76, 0x23, 0xeb, 5,    0xbe, 2,
+        0,    0x20, 0,    0xf7, 0xc6, 0,    0,    0x10, 0,    0x74, 0x0a, 0x8b, 0x40, 0x54, 0x8b, 0x40,
+        0x50, 0x85, 0xc0, 0x75, 0x20, 0x8b, 2,    0x8b, 0x70, 0x60, 0x85, 0xf6, 0x75, 0x12, 0x8b, 0x40,
+        0x50, 0x89, 2,    0x3b, 0x41, 8,    0x74, 0xbb, 0x85, 0xc0, 0x75, 0xe9, 0x5e, 0xc2, 4,    0,
+        0x8b, 0x0a, 0x8b, 0x41, 0x60, 0x89, 2,    0x5e, 0xc2, 4,    0};
+    constexpr unsigned char attachStart[] = {0x53, 0x55, 0x56, 0x8b, 0x74, 0x24, 0x10,
+                                             0x57, 0x8b, 0xf9, 0x8b, 0xce, 0xe8};
+    constexpr unsigned char attachLink[] = {0x8b, 0x46, 0x50, 0x33, 0xdb, 0x3b,
+                                            0xc3, 0x74, 0x13, 0x8b, 0xce, 0xe8};
+    constexpr unsigned char detachStart[] = {0x56, 0x8b, 0x74, 0x24, 8,    0x57, 0x8b,
+                                             0xf9, 0x6a, 0,    0x8b, 0xce, 0xe8};
+    constexpr unsigned char detachLink[] = {0x8b, 0x46, 0x3c, 0xa9, 0, 0x0c, 0x20, 0,
+                                            0x75, 0x1e, 0xa9, 0,    0, 4,    0};
+    std::uintptr_t method = 0;
+    if (Read(Address(0x245888) + 0x54, method) && method == next && MatchBytes(next, iterator))
+        nativeWorldNext = reinterpret_cast<WorldNext>(next);
+    if (!nativeWorldNext || !MatchBytes(attach, attachStart) || !MatchBytes(attach + 17, attachLink) ||
+        !MatchBytes(detach, detachStart) || !MatchBytes(detach + 17, detachLink))
+        return false;
+    auto* attachSite = reinterpret_cast<void*>(attach);
+    auto* detachSite = reinterpret_cast<void*>(detach);
+    if (MH_CreateHook(attachSite, reinterpret_cast<void*>(&AttachWorldHook),
+                      reinterpret_cast<void**>(&originalAttach)) != MH_OK)
+        return false;
+    if (MH_CreateHook(detachSite, reinterpret_cast<void*>(&DetachWorldHook),
+                      reinterpret_cast<void**>(&originalDetach)) != MH_OK) {
+        MH_RemoveHook(attachSite);
+        return false;
+    }
+    if (MH_EnableHook(attachSite) == MH_OK && MH_EnableHook(detachSite) == MH_OK)
+        return true;
+    MH_RemoveHook(detachSite);
+    MH_RemoveHook(attachSite);
+    originalAttach = nullptr;
+    originalDetach = nullptr;
+    return false;
+}
 void RegisterTruck(std::uintptr_t db, std::uintptr_t object, std::uintptr_t geometry) {
-    std::uintptr_t node = 0, vehicle = 0, address = 0;
-    char name[20]{};
-    if (!db || transport.count >= transport.trucks.size() || !Read(object + 4, address) || !address ||
-        !Read(address, name) || std::memcmp(name, "CheckInsideBox", 15) || !Read(geometry + 0x50, node) ||
-        !node || !Read(node + 0x54, vehicle) || !vehicle)
+    if (!db)
         return;
-    char model[80]{};
-    ReleaseObjectName(vehicle, model);
-    if (std::strncmp(model, "TruckRegular", 12) && std::strncmp(model, "TruckMilitaryRussian", 20))
+    std::uintptr_t address = 0;
+    char name[21]{};
+    if (!Read(object + 4, address) || !Read(address, name))
         return;
-    auto& truck = transport.trucks[transport.count];
-    CameraPose box;
-    if (!Read(geometry + 0x40, truck.extents) || !NativeBody::WorldRoot(object, reader, box) ||
-        !H2TruckBed::FromBox(box, truck.extents, truck.bed))
+    const bool military = !std::strncmp(name, "TruckMilitaryRussian", 20);
+    const bool covered = !std::strncmp(name, "TruckRegular", 12);
+    const bool modelVolume = military || covered;
+    const bool marker = !std::strncmp(name, "CheckInsideBox", 14) || !std::strncmp(name, "TruckPosBox", 11);
+    if (!modelVolume && !marker)
         return;
+    std::uintptr_t vehicle = modelVolume ? object : 0;
+    if (marker) {
+        // Follow the original vehicle hierarchy. A road position box or a
+        // script trigger on a different group is not a truck cargo bed.
+        std::uintptr_t node = geometry;
+        for (unsigned depth = 0; depth < 8; ++depth) {
+            if (!Read(node + 0x50, node) || !node)
+                break;
+            std::uintptr_t owner = 0;
+            char model[80]{};
+            if (!Read(node + 0x54, owner) || !owner)
+                break;
+            ReleaseObjectName(owner, model);
+            if (!std::strncmp(model, "TruckRegular", 12) ||
+                !std::strncmp(model, "TruckMilitaryRussian", 20)) {
+                vehicle = owner;
+                break;
+            }
+        }
+    }
+    if (!vehicle)
+        return;
+    Truck truck;
+    CameraPose pose;
+    Vec3 extents;
     truck.box = {Reference(db, object), object};
-    if (truck.box.reference)
-        ++transport.count;
+    truck.vehicle = {Reference(db, vehicle), vehicle};
+    if (!truck.box.reference || !truck.vehicle.reference || !Read(geometry + 0x40, extents) ||
+        !NativeBody::WorldRoot(object, reader, pose))
+        return;
+    truck.modelVolume = modelVolume;
+    if (modelVolume) {
+        const bool matched = military ? H2TruckBed::MilitaryVolume(extents, truck.localVolume, truck.extents)
+                                      : H2TruckBed::CoveredVolume(extents, truck.localVolume, truck.extents);
+        if (!matched)
+            return;
+        pose = H2TruckBed::VolumeWorld(pose, truck.localVolume);
+    } else
+        truck.extents = extents;
+    if (!H2TruckBed::FromBox(pose, truck.extents, truck.bed))
+        return;
+    auto end = transport.trucks.begin() + transport.count;
+    const auto existing = std::find_if(transport.trucks.begin(), end,
+                                       [&](const Truck& old) { return old.vehicle == truck.vehicle; });
+    if (existing != end) {
+        if (!existing->modelVolume || truck.modelVolume)
+            return;
+        for (auto& cargo : transport.cargo)
+            if (cargo.box == existing->box.reference)
+                cargo.box = truck.box.reference;
+        *existing = truck; // Prefer the mission's own cargo volume when present.
+    } else if (transport.count < transport.trucks.size())
+        transport.trucks[transport.count++] = truck;
 }
 constexpr char shotgunShellModel[] = "Cartridge_ShotgunEmpty_01";
 bool ShotgunShellModel(std::uintptr_t object, std::uintptr_t geometry) {
@@ -2200,6 +2491,53 @@ bool ShotgunShellModel(std::uintptr_t object, std::uintptr_t geometry) {
            !std::memcmp(name, shotgunShellModel, sizeof name) && Read(geometry + 0x68, primitive) &&
            primitive;
 }
+void DiscoverAmmoGeometry(std::uintptr_t object, std::uintptr_t node) {
+    if (shotgunShellGeometry && machineGunAmmoGeometry)
+        return;
+    std::uintptr_t text = 0;
+    char name[32]{};
+    unsigned primitive = 0;
+    if (!Read(object + 4, text) || !Read(text, name) || !std::memchr(name, 0, sizeof name))
+        return;
+    const bool shell = !shotgunShellGeometry && !std::strcmp(name, shotgunShellModel);
+    const bool belt = !machineGunAmmoGeometry && !std::strcmp(name, "Ammo_MG");
+    if ((shell || belt) && Read(node + 0x68, primitive) && primitive) {
+        if (shell)
+            shotgunShellGeometry = node;
+        if (belt)
+            machineGunAmmoGeometry = node;
+    }
+}
+struct IndexClass {
+    std::uintptr_t table = 0;
+    bool item = false, actor = false;
+};
+struct IndexClassCache {
+    std::array<IndexClass, 128> classes{};
+    unsigned count = 0;
+    IndexClass Lookup(std::uintptr_t table) {
+        const auto end = classes.begin() + count;
+        const auto found =
+            std::find_if(classes.begin(), end, [table](const auto& entry) { return entry.table == table; });
+        if (found != end)
+            return *found;
+        std::uintptr_t activate = 0;
+        const IndexClass entry{table, Method(table, 0x2cc, setOwner), BodyMethod(table, activate)};
+        if (count < classes.size())
+            classes[count++] = entry;
+        return entry;
+    }
+};
+void IndexCandidate(IndexClassCache& cache, std::uintptr_t db, std::uintptr_t object, std::uintptr_t table) {
+    const auto type = cache.Lookup(table);
+    if (type.actor)
+        RememberActor(db, object, table);
+    if (type.item) {
+        const auto reference = Reference(db, object);
+        if (reference)
+            pickupIndex.push_back({reference, object});
+    }
+}
 void ScanLevelBoundaries(std::uintptr_t root) {
     transport = {};
     levelBoundaryCount = 0;
@@ -2207,9 +2545,13 @@ void ScanLevelBoundaries(std::uintptr_t root) {
     machineGunAmmoGeometry = 0;
     shotgunShellScene = root;
     const auto db = Database();
-    VisitWorld(root, [db](std::uintptr_t object, std::uintptr_t geometry, std::uintptr_t table) {
+    pickupIndex.clear();
+    indexedRevision = worldRevision.load();
+    indexedAt = GetTickCount();
+    IndexClassCache classes;
+    VisitWorld(root, [&](std::uintptr_t object, std::uintptr_t geometry, std::uintptr_t table) {
         if (db)
-            RememberActor(db, object, table);
+            IndexCandidate(classes, db, object, table);
         RegisterTruck(db, object, geometry);
         if (!ItemJournal::level[0]) {
             char path[8]{};
@@ -2219,18 +2561,7 @@ void ScanLevelBoundaries(std::uintptr_t root) {
                 path[3] <= '9')
                 std::memcpy(ItemJournal::level, path, 4);
         }
-        if (!shotgunShellGeometry || !machineGunAmmoGeometry) {
-            std::uintptr_t address = 0;
-            char name[32]{};
-            unsigned primitive = 0;
-            if (Read(object + 4, address) && Read(address, name) && std::memchr(name, 0, sizeof name) &&
-                Read(geometry + 0x68, primitive) && primitive) {
-                if (!std::strcmp(name, shotgunShellModel))
-                    shotgunShellGeometry = geometry;
-                if (!std::strcmp(name, "Ammo_MG"))
-                    machineGunAmmoGeometry = geometry;
-            }
-        }
+        DiscoverAmmoGeometry(object, geometry);
         if (!setCollisionFlags || levelBoundaryCount == levelBoundaries.size())
             return;
         unsigned flags = 0;
@@ -2252,6 +2583,31 @@ void ScanLevelBoundaries(std::uintptr_t root) {
             return;
         }
     });
+    indexedItems = static_cast<std::uint32_t>(pickupIndex.size());
+    ++indexRebuilds;
+}
+bool RefreshWorldCandidates(std::uintptr_t db, std::uintptr_t root, DWORD now, bool force = false) {
+    const auto revision = worldRevision.load();
+    // Reconcile periodically as well, since script code can replace an
+    // instance without running the ordinary attach/detach pair.
+    if (PickupIndexFresh(worldIndexHooks, indexedAt, now, indexedRevision, revision, force))
+        return false;
+    pickupIndex.clear();
+    IndexClassCache classes;
+    const bool discoverTrucks = !transport.discoveryAt || now - transport.discoveryAt >= 1500;
+    if (discoverTrucks)
+        transport.discoveryAt = now;
+    VisitWorld(root, [&](std::uintptr_t object, std::uintptr_t node, std::uintptr_t table) {
+        if (discoverTrucks)
+            RegisterTruck(db, object, node);
+        DiscoverAmmoGeometry(object, node);
+        IndexCandidate(classes, db, object, table);
+    });
+    indexedRevision = revision;
+    indexedAt = now;
+    indexedItems = static_cast<std::uint32_t>(pickupIndex.size());
+    ++indexRebuilds;
+    return true;
 }
 std::uintptr_t PickupResources() {
     std::uintptr_t engine = 0, renderer = 0, resources = 0;
@@ -2264,31 +2620,18 @@ void UpdateTransport(std::uintptr_t db, std::uintptr_t player, DWORD now) {
         return;
     transport.updated = now;
     transport.current = nullptr;
-    transport.locked = false;
     CameraPose feet;
     const bool valid = NativeBody::WorldRoot(player, reader, feet);
     for (unsigned i = 0; i < transport.count; ++i) {
         auto& truck = transport.trucks[i];
-        const auto last = truck.bed.floor.position;
         CameraPose box;
-        const bool previous = truck.valid;
         truck.valid = Resolve(db, truck.box.reference) == truck.box.object &&
-                      NativeBody::WorldRoot(truck.box.object, reader, box) &&
-                      H2TruckBed::FromBox(box, truck.extents, truck.bed);
-        if (!truck.valid)
-            continue;
-        if (previous && Length(Subtract(last, truck.bed.floor.position)) > .15f)
-            truck.movingAt = now;
-        if (valid && truck.bed.Passenger(feet.position)) {
+                      NativeBody::WorldRoot(truck.box.object, reader, box);
+        if (truck.valid && truck.modelVolume)
+            box = H2TruckBed::VolumeWorld(box, truck.localVolume);
+        truck.valid = truck.valid && H2TruckBed::FromBox(box, truck.extents, truck.bed);
+        if (truck.valid && valid && truck.bed.Passenger(feet.position))
             transport.current = &truck;
-            std::uintptr_t climb = 0, owner = 0;
-            unsigned char locked = 0;
-            // MSG_LOCKHITMANINTRUCK remains active after the climb target
-            // disappears. Only consult it inside a validated cargo volume.
-            const bool scripted = Read(player + 0x1256, climb) && climb && Read(climb + 0x48a, owner) &&
-                                  owner == player && Read(climb + 0x49a, locked) && locked == 1;
-            transport.locked = scripted || (truck.movingAt && now - truck.movingAt < 300);
-        }
     }
     for (auto& cargo : transport.cargo) {
         if (!cargo.item.reference)
@@ -2327,13 +2670,13 @@ bool ReleaseInTruck(Item item, const CameraPose& pose, const Impulse& impulse, D
     Move(item.object, drop.Pose(truck->bed, 0.f));
     return true;
 }
-void OfferPickup(std::uintptr_t db, std::uintptr_t object, const CameraPose& wrist, const CameraPose& pose,
+void OfferPickup(std::uintptr_t db, Item item, const CameraPose& wrist, const CameraPose& pose,
                  const PickupShape& shape, unsigned side) {
     Vec3 point;
-    const float distance = ReachableItem(db, object, wrist, pose, shape, point);
+    const float distance = ReachableItem(db, item.object, wrist, pose, shape, point);
     if (distance >= PickupMiss || distance >= pickupHints[side].score)
         return;
-    pickupHints[side] = {object, point, distance};
+    pickupHints[side] = {item, point, distance};
     pickupShapes[side] = shape;
 }
 void FindAirbornePickup(std::uintptr_t db, const CameraPose& wrist, unsigned side, bool otherHandFree,
@@ -2352,32 +2695,26 @@ void FindAirbornePickup(std::uintptr_t db, const CameraPose& wrist, unsigned sid
             continue;
         const auto shape = MeasurePickup(object, PickupResources());
         if (!FloorPickup(pose, shape))
-            OfferPickup(db, object, wrist, pose, shape, side);
+            OfferPickup(db, release.item, wrist, pose, shape, side);
     }
 }
 void FindPickups(std::uintptr_t db, std::uintptr_t root, const NativeHands::VisualTargets& targets,
-                 unsigned eligible, const H2HandLayout::Hand (&hands)[2]) {
+                 unsigned eligible, const H2HandLayout::Hand (&hands)[2], bool forceIndex) {
+    LARGE_INTEGER start{}, end{}, frequency{};
+    QueryPerformanceCounter(&start);
     const auto resources = PickupResources();
     const auto now = GetTickCount();
     pickupRowCount = 0;
-    const bool scanActors = bodyPhysics && (!actorScan || now - actorScan >= 1500);
-    if (scanActors)
-        actorScan = now;
-    // A level can publish the cartridge model after the initial scene scan.
-    // Reuse the existing pickup walk, never walk the scene in an eye pass.
-    bool needShell = !shotgunShellGeometry;
-    VisitWorld(root, [&](std::uintptr_t object, std::uintptr_t node, std::uintptr_t table) {
-        if (needShell && ShotgunShellModel(object, node)) {
-            shotgunShellGeometry = node;
-            needShell = false;
-        }
-        if (scanActors)
-            RememberActor(db, object, table);
+    RefreshWorldCandidates(db, root, now, forceIndex);
+    for (const auto& item : pickupIndex) {
+        const auto object = item.object;
+        std::uintptr_t node = 0, table = 0;
         std::uint32_t flags = 0;
         CameraPose pose;
-        if (!Method(table, 0x2CC, setOwner) || !Read(node + 0x3C, flags) || (flags & 0x04000800u) ||
+        if (Resolve(db, item.reference) != object || !Read(object, table) || !Read(object + 8, node) ||
+            !Read(node + 0x3C, flags) || (flags & 0x04000800u) ||
             !NativeBody::WorldRoot(object, reader, pose))
-            return;
+            continue;
         unsigned nearby = 0;
         for (unsigned side = 0; side < 2; ++side) {
             const auto delta = Subtract(pose.position, targets.pose[side].position);
@@ -2386,21 +2723,26 @@ void FindPickups(std::uintptr_t db, std::uintptr_t root, const NativeHands::Visu
                 nearby |= 1u << side;
         }
         if (!nearby)
-            return;
+            continue;
         auto shape = MeasurePickup(object, resources);
         shape.floor = OnBoard(object) || FloorPickup(pose, shape);
         if (pickupRowCount < pickupRows.size()) {
             auto& row = pickupRows[pickupRowCount];
-            row.item = {Reference(db, object), object};
-            if (row.item.reference && ItemCaption(db, object, row.name))
+            row.item = item;
+            if (ItemCaption(db, object, row.name))
                 ++pickupRowCount;
         }
         for (unsigned side = 0; side < 2; ++side) {
             if (!(nearby & (1u << side)))
                 continue;
-            OfferPickup(db, object, targets.pose[side], pose, shape, side);
+            OfferPickup(db, item, targets.pose[side], pose, shape, side);
         }
-    });
+    }
+    ++pickupQueries;
+    if (QueryPerformanceCounter(&end) && QueryPerformanceFrequency(&frequency) && frequency.QuadPart > 0 &&
+        end.QuadPart >= start.QuadPart)
+        pickupQueryMicros +=
+            static_cast<std::uint64_t>((end.QuadPart - start.QuadPart) * 1000000 / frequency.QuadPart);
 }
 
 Vec3 BodyPalm(const CameraPose& wrist) {
@@ -2488,7 +2830,8 @@ std::uintptr_t FindBody(std::uintptr_t db, std::uintptr_t root, const CameraPose
         // cached animation to nominate a limb before requesting a solver.
         H2Skeleton::Metadata model;
         std::uintptr_t node = 0, bones = 0;
-        if (!Read(actor + 8, node) || !H2Skeleton::LoadGeometry(image, node, reader, model) ||
+        if (!Read(actor + 8, node) ||
+            !H2Skeleton::LoadGeometry(image, node, H2Skeleton::ProcessReader{}, model) ||
             !H2Skeleton::Animated(image, model, reader, bones))
             return;
         for (const char* name : {"LEFT_HAND", "RIGHT_HAND", "LEFT_FOOT", "RIGHT_FOOT"}) {
@@ -2513,11 +2856,16 @@ std::uintptr_t FindBody(std::uintptr_t db, std::uintptr_t root, const CameraPose
         if (Resolve(db, item.reference) == item.object)
             consider(item.object, nullptr);
     }
-    if (!choice.free.actor && scanWorld)
-        VisitWorld(root, [&](std::uintptr_t actor, std::uintptr_t, std::uintptr_t table) {
-            RememberActor(db, actor, table);
-            consider(actor, nullptr);
-        });
+    if (!choice.free.actor && scanWorld && RefreshWorldCandidates(db, root, GetTickCount(), true)) {
+        for (unsigned i = 0; i < sceneActorCount; ++i) {
+            const auto& item = sceneActors[i];
+            if (Resolve(db, item.reference) == item.object)
+                consider(item.object, nullptr);
+        }
+    }
+    if (!choice.free.actor && scanWorld && sceneActorCount == sceneActors.size())
+        VisitWorld(root,
+                   [&](std::uintptr_t actor, std::uintptr_t, std::uintptr_t) { consider(actor, nullptr); });
     return choice.Selected();
 }
 bool GrabBody(std::uintptr_t db, std::uintptr_t actor, const CameraPose& wrist, unsigned side,
@@ -2634,12 +2982,40 @@ bool MoveBody(std::uintptr_t db, const CameraPose& wrist, unsigned side, DWORD n
 }
 
 void NotifyScriptPickup(std::uintptr_t db, std::uintptr_t player, Item item) {
-    std::uint32_t typeRef = 0;
-    std::uintptr_t playerTableAddress = 0, name = 0;
+    std::uintptr_t table = 0, playerTableAddress = 0;
+    if (!Owned(db, player, item, table) || !Read(player, playerTableAddress) ||
+        playerTableAddress != Address(playerTable))
+        return;
+    bool listed = false;
+    if (!VisitInventory(db, player,
+                        [&](Item entry) {
+                            listed = entry.reference == item.reference && entry.object == item.object;
+                            return !listed;
+                        }) ||
+        !listed || !Owned(db, player, item, table))
+        return;
+
+    // The native PickupItem class command also changes player animation
+    // state. A tracked grip has already attached the object. Reproduce the
+    // verified stock script notification branch using ZItem::GetItemTemplate.
+    constexpr std::uintptr_t templateRva = 0x742f0;
+    const auto rva = H2ExeProfile::Rva(templateRva);
+    const auto getter = CodeMethod(table, 0x2c4);
+    constexpr unsigned char originalEntry[] = {0x8b, 0x41, 0x60, 0x8b, 0x0d, 0x64, 0x8c, 0x6a,
+                                               0x00, 0x8b, 0x89, 0x98, 0x00, 0x00, 0x00, 0x50,
+                                               0xe8, 0x2b, 0x00, 0xfb, 0xff, 0xc3};
+    unsigned char signature[sizeof originalEntry]{};
+    if (!rva || getter != image + rva || !Read(getter, signature) ||
+        !H2ExeProfile::Matches(templateRva, signature, originalEntry, sizeof signature))
+        return;
+    using Template = std::uintptr_t(__thiscall*)(void*);
+    const auto type = reinterpret_cast<Template>(getter)(reinterpret_cast<void*>(item.object));
+    std::uint32_t reference = 0;
+    std::uintptr_t name = 0;
     char templateName[128]{};
-    if (!Read(item.object + 0x60, typeRef) || !Read(Resolve(db, typeRef) + 4, name) ||
-        !Read(name, templateName) || !templateName[0] || !std::memchr(templateName, 0, sizeof templateName) ||
-        !Read(player, playerTableAddress) || playerTableAddress != Address(playerTable))
+    if (!type || !Read(item.object + 0x60, reference) || Resolve(db, reference) != type ||
+        !Read(type + 4, name) || !Read(name, templateName) || !templateName[0] ||
+        !std::memchr(templateName, 0, sizeof templateName))
         return;
     const auto lookup = image + (H2ExeProfile::IsSteam() ? 0x1eed0u : 0x206e0u);
     const auto send = image + (H2ExeProfile::IsSteam() ? 0x3cbe0u : 0x3e420u);
@@ -2648,20 +3024,12 @@ void NotifyScriptPickup(std::uintptr_t db, std::uintptr_t player, Item item) {
     if (CodeMethod(playerTableAddress, 0x120) != send || !MatchBytes(lookup, lookupEntry) ||
         !MatchBytes(send, sendEntry))
         return;
-    bool listed = false;
-    if (!VisitInventory(db, player,
-                        [&](Item entry) {
-                            listed = entry.reference == item.reference;
-                            return !listed;
-                        }) ||
-        !listed)
-        return;
     using Lookup = std::uint16_t(__thiscall*)(void*, const char*, unsigned, const char*, unsigned);
     using Send = void(__thiscall*)(void*, void*, unsigned, const void*);
     const auto message =
         reinterpret_cast<Lookup>(lookup)(reinterpret_cast<void*>(db), "SCR_PICKUPITEM", 0,
                                          "Z:\\code\\engine\\geomsextend\\zlnkwhands.cpp", 0x4ac);
-    if (!message)
+    if (!message || !Owned(db, player, item, table))
         return;
     auto* actor = reinterpret_cast<void*>(player);
     reinterpret_cast<Send>(send)(actor, actor, message, templateName);
@@ -2734,8 +3102,11 @@ void CarrySupply(unsigned side, Item item, const CameraPose& original, const Cam
     Move(item.object, SupplyHandPose(wrist, center, clearance, units, side));
 }
 
-Item Pickup(std::uintptr_t db, std::uintptr_t player, unsigned side, std::uintptr_t object,
-            const CameraPose& wrist, bool otherHandFree, std::uint32_t recenter) {
+Item Pickup(std::uintptr_t db, std::uintptr_t player, unsigned side, Item candidate, const CameraPose& wrist,
+            bool otherHandFree, std::uint32_t recenter) {
+    const auto object = candidate.object;
+    if (!candidate.Live([db](std::uint32_t ref) { return Resolve(db, ref); }))
+        return {};
     std::uintptr_t table = 0, geometry = 0, oldParent = 0, oldParentGeometry = 0;
     CameraPose original;
     Vec3 point;
@@ -2745,7 +3116,7 @@ Item Pickup(std::uintptr_t db, std::uintptr_t player, unsigned side, std::uintpt
         !Read(object + 8, geometry) || !Read(geometry + 0x50, oldParentGeometry) ||
         !Read(oldParentGeometry + 0x54, oldParent) || !oldParent)
         return {};
-    const auto playerReference = Reference(db, player), reference = Reference(db, object);
+    const auto playerReference = Reference(db, player), reference = candidate.reference;
     if (!playerReference || !reference)
         return {};
     if (AmmunitionItem(object)) {
@@ -2963,6 +3334,89 @@ void PreservePoisonDrops(std::uintptr_t db, std::uintptr_t player, DWORD now) {
     }
 }
 
+// A multi-material optic can reference a bounds header preceding several
+// draw chunks. Read that verified geometry resource's local box as well.
+bool OpticGeometryCenter(std::uintptr_t resources, std::uint32_t primitive, Vec3& center) {
+    Vec3 bounds[2]{};
+    if (!H2WeaponScaleOwner::MeshBounds(resources, primitive, reader, bounds)) {
+        std::uint32_t header = 0, next = 0;
+        if (!resources || !Read(resources + primitive + 0x18, header) || !header || header >= primitive ||
+            primitive - header > 0x4000 || !Read(resources + primitive + 8, next) || next <= header ||
+            next >= primitive || !Read(resources + header + 0x24, bounds) || !Finite(bounds[0]) ||
+            !Finite(bounds[1]))
+            return false;
+    }
+    const auto extent = Subtract(bounds[0], bounds[1]);
+    const auto midpoint = Scale(Add(bounds[0], bounds[1]), .5f);
+    if (extent.x < 0 || extent.y < 0 || extent.z < 0 || Dot(extent, extent) > .25f * units * units ||
+        Dot(midpoint, midpoint) > .25f * units * units)
+        return false;
+    center = midpoint;
+    return true;
+}
+
+void FitHeldOptics(std::uintptr_t db, std::uintptr_t player, const H2HandLayout::Hand (&hands)[2],
+                   const NativeHands::VisualTargets& targets) {
+    for (unsigned side = 0; side < 2; ++side) {
+        auto& mount = opticMounts[side];
+        if (!hands[side].active || !targets.active[side]) {
+            mount = {};
+            continue;
+        }
+        const Item item{hands[side].reference, Resolve(db, hands[side].reference)};
+        if (item.reference != mount.item.reference || item.object != mount.item.object) {
+            mount = {};
+            unsigned type = 0;
+            std::uintptr_t table = 0;
+            if (!Owned(db, player, item, table) || !Read(item.object + 0x60, type))
+                continue;
+            mount.item = item;
+            const auto model = Resolve(db, type);
+            const bool goggles = H2PairEquipGuard::Name(model, "NightvisionGoggles", reader);
+            if (!goggles && (side || !H2PairEquipGuard::Name(model, "Binoculars", reader)))
+                continue;
+
+            // The grip marker is offset from the visible binocular mesh. Seat
+            // the visible model itself at the palm, using its authored geometry.
+            std::array<std::uintptr_t, 65> bases{};
+            unsigned count = 0;
+            if (!H2WeaponScaleOwner::Enumerate(image, item.object, reader, bases, count)) {
+                mount = {};
+                continue;
+            }
+            for (unsigned i = 1; i < count; ++i) {
+                std::uintptr_t entity = 0, name = 0;
+                char text[32]{};
+                unsigned primitive = 0;
+                CameraPose local;
+                if (!Read(bases[i] + 0x54, entity) || !Read(entity + 4, name) || !Read(name, text) ||
+                    !std::memchr(text, 0, sizeof text) || std::strcmp(text, goggles ? "Goggles" : "Binocs") ||
+                    !Read(bases[i] + 0x68, primitive) || !primitive ||
+                    !H2WeaponScaleOwner::Local(bases[i], bases[0], reader, local))
+                    continue;
+                mount.center = local.position;
+                Vec3 meshCenter;
+                if (goggles && OpticGeometryCenter(PickupResources(), primitive, meshCenter))
+                    mount.center = Add(local.position, NativeBody::Transform(local.basis, meshCenter));
+                mount.mounted = true;
+                mount.binocular = !goggles;
+                break;
+            }
+            if (!mount.mounted) {
+                mount = {};
+                continue;
+            }
+            if (goggles) {
+                // Markerless stock attachments inherit the item's root matrix.
+                // Once owned, its old floor transform must be cleared or the
+                // renderer applies a second world-space translation.
+                const CameraPose attachment{{{0, 0, 1}, {0, 1, 0}, {1, 0, 0}}, {}};
+                Move(item.object, attachment);
+            }
+        }
+    }
+}
+
 void UpdateSupply(std::uintptr_t db, std::uintptr_t player, unsigned side,
                   const NativeHands::VisualTargets& targets, const Hands::TrackingFrame& tracking, DWORD now,
                   bool wheel) {
@@ -3089,9 +3543,14 @@ void DropNpcInventory(std::uintptr_t db, std::uintptr_t player, DWORD now) {
         H2HandLayout::Hand hands[2]{};
         if (!NativeHandsOf(actor, hands))
             continue;
+        const auto list = nativeInventoryList
+                              ? H2InventoryAccess::List(image, inventoryProfile, actor, reader)
+                              : inventory + H2InventoryAccess::listOffset;
+        if (!list)
+            continue;
         std::array<Item, 64> loot{};
         unsigned count = 0;
-        if (!VisitOwnedItems(db, actor, inventory + 0x122, [&](Item item) {
+        if (!VisitOwnedItems(db, actor, list, [&](Item item) {
                 loot[count++] = item;
                 return count < loot.size();
             }))
@@ -3173,8 +3632,18 @@ bool Drop(std::uintptr_t db, std::uintptr_t player, unsigned side, Item item, co
     CameraPose pose;
     float renderedScale = 1.f;
     const bool weapon = NativeWeaponMath::WeaponClass(item.object, reader);
+    const auto& optic = opticMounts[side];
+    const bool mountedOptic =
+        optic.mounted && optic.item.reference == item.reference && optic.item.object == item.object;
+    if (mountedOptic) {
+        CameraPose native;
+        const bool attached = NativeWeaponScale::StockHeldPose(item.object, native);
+        pose = optic.binocular && attached
+                   ? BinocularHandPose(wrist, native, units, side)
+                   : OpticHandPose(wrist, optic.center, units, side, attached ? &native.basis : nullptr);
+    }
     const bool rendered = weapon && NativeWeaponScale::RenderedGrip(item.object, pose, renderedScale);
-    const bool stock = !rendered && NativeWeaponScale::StockHeldPose(item.object, pose);
+    const bool stock = mountedOptic || (!rendered && NativeWeaponScale::StockHeldPose(item.object, pose));
     const bool root = !rendered && !stock && NativeBody::WorldRoot(item.object, reader, pose);
     if (weapon && !rendered && !stock && !root) {
         if (trace)
@@ -3192,7 +3661,7 @@ bool Drop(std::uintptr_t db, std::uintptr_t player, unsigned side, Item item, co
     if (!weapon) {
         // A prop may still have the origin of the inventory or a previous
         // room as its world root. Trace only the short path from the hand.
-        if (!PropNearWrist(stock || root, pose.position, wrist.position, units)) {
+        if (!mountedOptic && !PropNearWrist(stock || root, pose.position, wrist.position, units)) {
             const auto shape = MeasurePickup(item.object, PickupResources());
             const auto center = shape.bounds ? Scale(Add(shape.low, shape.high), .5f) : Vec3{};
             pose = SupplyHandPose(wrist, center, 0.f, units, side);
@@ -3262,7 +3731,95 @@ void ClearHandInput(Hand& hand) {
     hand.inputAt = hand.nextBodyProbe = 0;
     hand.shoulder = hand.notifiedSlot = NoHolster;
 }
+bool OpticalGripOwner(std::uintptr_t db, std::uintptr_t player) {
+    std::uintptr_t root = 0, table = 0;
+    return db && opticalGrip.player == player && playerOwner == player && Read(db + 0xad8, root) && root &&
+           root == opticalGrip.scene && root == sceneOwner && Read(player, table) &&
+           table == Address(playerTable);
+}
+bool OpticalInput(const Hands::TrackingFrame& tracking, unsigned side, DWORD now) {
+    const auto& hand = tracking.hands[side];
+    return tracking.present && tracking.mounted && Hands::Fresh(tracking.head, now) && hand.inputValid &&
+           Hands::Fresh(hand.pose, now) && std::isfinite(hand.grip) && hand.grip >= 0.f && hand.grip <= 1.01f;
+}
+bool OpticalWrist(std::uintptr_t player, const Hands::TrackingFrame& tracking, unsigned side,
+                  CameraPose& wrist) {
+    if (!opticalGrip.anchored || opticalGrip.recenter != static_cast<std::uint32_t>(VRBridge::RecenterAck()))
+        return false;
+    CameraPose root;
+    if (!NativeBody::WorldRoot(player, reader, root) || !ValidatePose(root))
+        return false;
+    const auto head =
+        NativeRigMath::ToWorld(root, {opticalGrip.localHead.basis, opticalGrip.localHead.position});
+    const auto& hand = tracking.hands[side].pose;
+    const auto vec = [](const float* p) { return Vec3{p[0], p[1], p[2]}; };
+    return NativeHandsMath::ControllerTarget(head, head.position, opticalGrip.reference, hand.rotation,
+                                             vec(hand.position), vec(tracking.head.position), side, units,
+                                             1.25f, wrist);
+}
+bool OpticalDrop(std::uintptr_t db, std::uintptr_t player, unsigned side, OpticalGrip::Hand& lease,
+                 H2HandLayout::Hand (&hands)[2], const CameraPose& wrist, DWORD now) {
+    if (lease.attemptedAt && now - lease.attemptedAt < 80)
+        return false;
+    lease.attemptedAt = now;
+    if (!Drop(db, player, side, lease.item, wrist, {}, now, 0))
+        return false;
+    held[side] = {};
+    hands[side] = {};
+    opticMounts[side] = {};
+    lease = {};
+    return true;
+}
+unsigned FinishOpticalGrips(std::uintptr_t db, std::uintptr_t player, H2HandLayout::Hand (&hands)[2],
+                            const NativeHands::VisualTargets& targets, const Hands::TrackingFrame& tracking,
+                            DWORD now, bool busy) {
+    if (!opticalGrip.player)
+        return 0;
+    if (!OpticalGripOwner(db, player)) {
+        opticalGrip = {};
+        return 0;
+    }
+    if (NativeOptic::Current(player) != NativeOptic::Mode::None)
+        return 0;
+    if (!opticalGrip.entered) {
+        if (now - opticalGrip.started > 2000)
+            opticalGrip = {};
+        return 0;
+    }
+    unsigned reserved = 0;
+    for (unsigned side = 0; side < 2; ++side) {
+        auto& lease = opticalGrip.hand[side];
+        std::uintptr_t table = 0;
+        if (!lease.item.reference || !hands[side].active || hands[side].reference != lease.item.reference ||
+            !Owned(db, player, lease.item, table)) {
+            lease = {};
+            continue;
+        }
+        if (!lease.released && OpticalInput(tracking, side, now)) {
+            if (tracking.hands[side].grip <= .25f)
+                lease.released = true;
+            else {
+                held[side].item = lease.item;
+                held[side].grip.down = true;
+                lease = {};
+                continue;
+            }
+        }
+        if (!lease.released)
+            continue;
+        reserved |= 1u << side;
+        if (busy || (!lease.posed && !targets.active[side]))
+            continue;
+        OpticalDrop(db, player, side, lease, hands, lease.posed ? lease.releasePose : targets.pose[side],
+                    now);
+    }
+    if (!opticalGrip.hand[0].item.reference && !opticalGrip.hand[1].item.reference)
+        opticalGrip = {};
+    return reserved;
+}
 void Suspend() {
+    if (!opticalGrip.player)
+        opticMounts[0] = opticMounts[1] = {};
     transport.current = nullptr;
     transport.updated = 0;
     const auto db = Database();
@@ -3338,15 +3895,90 @@ template <std::size_t N> bool Signature(std::uintptr_t rva, const unsigned char 
 } // namespace
 
 namespace NativeWorldItems {
+void BeginOpticalGrips(std::uintptr_t player, const Hands::TrackingFrame& tracking) {
+    opticalGrip = {};
+    const auto db = Database();
+    std::uintptr_t root = 0;
+    H2HandLayout::Hand hands[2];
+    if (!installed || !db || playerOwner != player || !Read(db + 0xad8, root) || root != sceneOwner ||
+        !NativeHandsOf(player, hands))
+        return;
+    opticalGrip.player = player;
+    opticalGrip.scene = root;
+    opticalGrip.started = GetTickCount();
+    const auto now = opticalGrip.started;
+    for (unsigned side = 0; side < 2; ++side) {
+        const Item item{hands[side].reference, Resolve(db, hands[side].reference)};
+        std::uintptr_t table = 0;
+        if (hands[side].active && hands[1 - side].reference != item.reference &&
+            OpticalInput(tracking, side, now) && tracking.hands[side].grip > .25f &&
+            (tracking.hands[side].grip >= .65f || held[side].grip.down) && Owned(db, player, item, table))
+            opticalGrip.hand[side].item = item;
+    }
+    NativeHands::VisualTargets targets;
+    Hands::TrackingFrame source;
+    CameraPose playerRoot;
+    if (!NativeHands::GetVisualTargets(targets, source) || targets.player != player ||
+        !NativeBody::WorldRoot(player, reader, playerRoot) || !ValidatePose(playerRoot))
+        return;
+    for (unsigned side = 0; side < 2; ++side) {
+        if (!targets.active[side] || !OpticalInput(source, side, now))
+            continue;
+        const auto& hand = source.hands[side].pose;
+        const auto vec = [](const float* p) { return Vec3{p[0], p[1], p[2]}; };
+        CameraPose base{targets.trackingBase, {}}, offset;
+        if (!NativeHandsMath::ControllerTarget(base, {}, targets.trackingReference, hand.rotation,
+                                               vec(hand.position), vec(source.head.position), side, units,
+                                               1.25f, offset))
+            continue;
+        base.position = Subtract(targets.pose[side].position, offset.position);
+        opticalGrip.localHead = NativeRigMath::ToModel(playerRoot, base);
+        opticalGrip.reference = targets.trackingReference;
+        opticalGrip.recenter = targets.recenter;
+        opticalGrip.anchored = true;
+        break;
+    }
+}
+unsigned ObserveOpticalGrips(std::uintptr_t player, const Hands::TrackingFrame& tracking,
+                             unsigned opticSide) {
+    const auto db = Database();
+    H2HandLayout::Hand hands[2];
+    if (!OpticalGripOwner(db, player) || !NativeHandsOf(player, hands))
+        return 0;
+    opticalGrip.entered = true;
+    const auto now = GetTickCount();
+    unsigned released = 0;
+    for (unsigned side = 0; side < 2; ++side) {
+        auto& lease = opticalGrip.hand[side];
+        std::uintptr_t table = 0;
+        if (!lease.item.reference || !hands[side].active || hands[side].reference != lease.item.reference ||
+            !Owned(db, player, lease.item, table)) {
+            lease = {};
+            continue;
+        }
+        if (!lease.released && OpticalInput(tracking, side, now) && tracking.hands[side].grip <= .25f) {
+            lease.released = true;
+            lease.posed = OpticalWrist(player, tracking, side, lease.releasePose);
+        }
+        if (!lease.released)
+            continue;
+        released |= 1u << side;
+        // ScopeCamera still owns its optical item until the native exit
+        // completes. Other independent items can safely drop immediately.
+        if (opticSide < 2 && side != opticSide && lease.posed)
+            OpticalDrop(db, player, side, lease, hands, lease.releasePose, now);
+    }
+    return released;
+}
 void MissionRestarted(std::uintptr_t player) {
     NativeWeapon::MissionRestarted();
-    // A reload may reuse both the scene root and the player allocation.
-    if (player && player == playerOwner) {
-        ItemJournal::Begin();
-        checkStartingInventory = true;
-        captureStartingHands = true;
-        startingHands[0] = startingHands[1] = 0;
-    }
+    NativeMelee::MissionRestarted();
+    ClearSceneState();
+    if (player)
+        ++missionGeneration;
+}
+std::uint32_t MissionGeneration() {
+    return missionGeneration.load();
 }
 void ObserveThrownImpact(std::uintptr_t object, std::uint32_t reference, const CameraPose& pose,
                          std::uint32_t now) {
@@ -3372,10 +4004,14 @@ bool FocusedPickup(std::uintptr_t player, unsigned side, PickupCaption& out) {
     const auto now = GetTickCount();
     const bool found = player && pickupPlayer == player && now - pickupTick <= 150 &&
                        pickupCaptions[side].name[0] && now - pickupCaptionSince[side] >= 70;
-    if (found)
+    Item candidate;
+    if (found) {
         out = pickupCaptions[side];
+        candidate = {pickupCaptionRefs[side], out.object};
+    }
     ReleaseSRWLockShared(&pickupLock);
-    return found;
+    const auto db = found ? Database() : 0;
+    return db && candidate.Live([db](std::uint32_t ref) { return Resolve(db, ref); });
 }
 bool IsDragAction(const char* caption, std::size_t capacity) {
     if (!installed || !bodyPhysics || !caption || !std::memchr(caption, 0, capacity))
@@ -3387,7 +4023,7 @@ bool IsDragAction(const char* caption, std::size_t capacity) {
     return db && Localized(db, "AllLevels/Actions", "DragdeadBody", translated) &&
            lstrcmpiA(caption, translated.data()) == 0;
 }
-bool IsGripAction(const char* caption, std::size_t capacity) {
+bool IsGripAction(std::uintptr_t player, const char* caption, std::size_t capacity) {
     if (!installed || !caption)
         return false;
     const auto end = static_cast<const char*>(std::memchr(caption, 0, capacity));
@@ -3408,16 +4044,39 @@ bool IsGripAction(const char* caption, std::size_t capacity) {
         std::strncmp(caption, format.data(), prefix) || std::strcmp(end - suffix, field + 2))
         return false;
     const auto length = static_cast<std::size_t>(end - suffix - caption - prefix);
-    for (unsigned i = 0; i < pickupRowCount; ++i) {
-        const auto& row = pickupRows[i];
-        if (std::strlen(row.name.data()) != length || _strnicmp(row.name.data(), caption + prefix, length))
-            continue;
+    const auto matchesCaption = [&](const std::array<char, 64>& name) {
+        return std::strlen(name.data()) == length && !_strnicmp(name.data(), caption + prefix, length);
+    };
+    const auto freeVisible = [&](Item item) {
         std::uintptr_t table = 0, node = 0;
         std::uint32_t flags = 0;
-        if (Resolve(db, row.item.reference) == row.item.object && Read(row.item.object, table) &&
-            Read(row.item.object + 8, node) && Read(node + 0x3c, flags) && !(flags & 0x04000800u) &&
-            FreeItem(db, row.item.object, table, true))
+        return Resolve(db, item.reference) == item.object && Read(item.object, table) &&
+               Read(item.object + 8, node) && Read(node + 0x3c, flags) && !(flags & 0x04000800u) &&
+               FreeItem(db, item.object, table, true);
+    };
+    for (unsigned i = 0; i < pickupRowCount; ++i) {
+        const auto& row = pickupRows[i];
+        if (matchesCaption(row.name) && freeVisible(row.item))
             return true;
+    }
+    // Pickup focus intentionally stops scanning when both hands are busy.
+    // The native action list still needs to recognise nearby free items.
+    std::uintptr_t root = 0;
+    CameraPose feet;
+    if (!player || !Read(db + 0xad8, root) || !root || root != sceneOwner ||
+        !NativeBody::WorldRoot(player, reader, feet))
+        return false;
+    RefreshWorldCandidates(db, root, GetTickCount());
+    for (const auto item : pickupIndex) {
+        CameraPose pose;
+        std::array<char, 64> name{};
+        if (!freeVisible(item) || !NativeBody::WorldRoot(item.object, reader, pose) ||
+            Length(Subtract(pose.position, feet.position)) > 3.f * units ||
+            !ItemCaption(db, item.object, name) || !matchesCaption(name))
+            continue;
+        if (pickupRowCount < pickupRows.size())
+            pickupRows[pickupRowCount++] = {item, name};
+        return true;
     }
     return false;
 }
@@ -3780,6 +4439,61 @@ void InventorySelection(std::uintptr_t player, unsigned gripMask) {
                         gripMask == 1 ? 0u : 1u,
                         GetTickCount()};
 }
+static bool __fastcall HeroLoadHook(void* actor, void*, void* archive) {
+    const bool loaded = originalHeroLoad(actor, archive);
+    if (loaded) {
+        MissionRestarted(reinterpret_cast<std::uintptr_t>(actor));
+        if (diagnostic)
+            diagnostic("H2 native hero load: invalidated VR mission state.");
+    }
+    return loaded;
+}
+static void __fastcall HeroInitHook(void* actor, void*) {
+    originalHeroInit(actor);
+    MissionRestarted(reinterpret_cast<std::uintptr_t>(actor));
+    if (diagnostic)
+        diagnostic("H2 native hero initialization: invalidated VR mission state.");
+}
+static bool InstallHeroLifecycle() {
+    // ZHITMAN2::Load (vf006) and ClassInit2 (vf083). Check both the hero
+    // vtable and independent instruction windows in each retail image.
+    const auto load = image + (H2ExeProfile::IsSteam() ? 0x110e00 : 0x112800);
+    const auto init = image + (H2ExeProfile::IsSteam() ? 0x111970 : 0x113370);
+    constexpr unsigned char loadPrefix[]{0x64, 0xa1, 0, 0, 0, 0, 0x6a, 0xff, 0x68};
+    constexpr unsigned char loadFrame[]{0x50, 0x64, 0x89, 0x25, 0, 0,    0,    0,    0x81,
+                                        0xec, 0x84, 1,    0,    0, 0x56, 0x57, 0x8b, 0xbc,
+                                        0x24, 0x9c, 1,    0,    0, 0x57, 0x8b, 0xf1, 0xe8};
+    constexpr unsigned char loadReturn[]{0xb0, 1,    0x5d, 0x8b, 0x8c, 0x24, 0x8c, 1, 0, 0,
+                                         0x5f, 0x5e, 0x64, 0x89, 0x0d, 0,    0,    0, 0, 0x81,
+                                         0xc4, 0x90, 1,    0,    0,    0xc2, 4,    0};
+    constexpr unsigned char initPrefix[]{0x51, 0x56, 0x8b, 0xf1, 0xe8};
+    constexpr unsigned char initOwner[]{0x8b, 0x88, 0x98, 0, 0, 0, 0x56, 0xe8};
+    constexpr unsigned char initStore[]{0x89, 0x86, 0x6d, 0x0b, 0, 0};
+    std::uintptr_t method = 0;
+    if (!Read(Address(playerTable) + 0x18, method) || method != load ||
+        !Read(Address(playerTable) + 0x14c, method) || method != init || !MatchBytes(load, loadPrefix) ||
+        !MatchBytes(load + 13, loadFrame) || !MatchBytes(load + 0xa5a, loadReturn) ||
+        !MatchBytes(init, initPrefix) || !MatchBytes(init + 14, initOwner) ||
+        !MatchBytes(init + 26, initStore))
+        return false;
+    auto* loadSite = reinterpret_cast<void*>(load);
+    auto* initSite = reinterpret_cast<void*>(init);
+    if (MH_CreateHook(loadSite, reinterpret_cast<void*>(&HeroLoadHook),
+                      reinterpret_cast<void**>(&originalHeroLoad)) != MH_OK)
+        return false;
+    if (MH_CreateHook(initSite, reinterpret_cast<void*>(&HeroInitHook),
+                      reinterpret_cast<void**>(&originalHeroInit)) != MH_OK) {
+        MH_RemoveHook(loadSite);
+        return false;
+    }
+    if (MH_EnableHook(loadSite) == MH_OK && MH_EnableHook(initSite) == MH_OK)
+        return true;
+    MH_RemoveHook(initSite);
+    MH_RemoveHook(loadSite);
+    originalHeroLoad = nullptr;
+    originalHeroInit = nullptr;
+    return false;
+}
 bool Initialize(bool enabled, float unitsPerMetre, Log log, const wchar_t* releaseLogPath) {
     image = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr));
     if (!enabled)
@@ -3798,6 +4512,20 @@ bool Initialize(bool enabled, float unitsPerMetre, Log log, const wchar_t* relea
                 Method(Address(playerTable), 0x4C4, dropItem) &&
                 Method(Address(bodyTable), 0x84, setVelocity);
     if (installed) {
+        inventoryProfile = H2InventoryAccess::CurrentProfile();
+        nativeInventoryList = H2InventoryAccess::VerifyList(image, inventoryProfile, reader);
+        nativeDerivedFrom = H2InventoryAccess::VerifyDerived(image, inventoryProfile, reader);
+        if (log)
+            log(nativeInventoryList ? "H2 verified the embedded native inventory list."
+                                    : "H2 inventory list uses its original message query.");
+        worldIndexHooks = InstallWorldIndex();
+        if (log)
+            log(worldIndexHooks ? "H2 pickup index follows native scene attachment changes."
+                                : "H2 pickup index uses a fresh scene walk for each query.");
+        const bool lifecycle = InstallHeroLifecycle();
+        if (log)
+            log(lifecycle ? "H2 native hero load and initialization hooks installed."
+                          : "H2 native hero lifecycle profile unavailable.");
         const auto flags = image + (H2ExeProfile::IsSteam() ? 0x1BAC80 : 0x1BBFA0);
         constexpr unsigned char flagsPrefix[]{0x53, 0x55, 0x8B, 0x6C, 0x24, 0x10, 0x56, 0xBB,
                                               0,    0x20, 0,    0,    0x85, 0xEB, 0x57};
@@ -3858,11 +4586,6 @@ bool Initialize(bool enabled, float unitsPerMetre, Log log, const wchar_t* relea
     return installed;
 }
 
-TruckRide Passenger(std::uintptr_t player) {
-    if (!player || playerOwner != player || !transport.current || GetTickCount() - transport.updated > 100)
-        return TruckRide::Outside;
-    return transport.locked ? TruckRide::Locked : TruckRide::Parked;
-}
 unsigned PreparePickupFocus(std::uintptr_t player, bool gameplay, unsigned occupiedGrip) {
     pickupAttempt = 0;
     const auto clear = []() {
@@ -3909,35 +4632,41 @@ unsigned PreparePickupFocus(std::uintptr_t player, bool gameplay, unsigned occup
         const bool press = raw.grip >= .65f && held[side].grip.armed && !held[side].grip.down;
         CameraPose item;
         std::uintptr_t itemTable = 0;
-        if (hint.object) {
-            if (!Read(hint.object, itemTable) ||
-                !FreeItem(db, hint.object, itemTable, !hands[1 - side].active) ||
-                !NativeBody::WorldRoot(hint.object, reader, item) ||
-                (hint.score = ReachableItem(db, hint.object, targets.pose[side], item, pickupShapes[side],
+        if (press && hint.item.object && worldIndexHooks && indexedRevision != worldRevision.load()) {
+            RefreshWorldCandidates(db, root, now);
+            if (std::find(pickupIndex.begin(), pickupIndex.end(), hint.item) == pickupIndex.end())
+                hint = {};
+        }
+        if (hint.item.object) {
+            const auto candidate = hint.item.object;
+            if (!hint.item.Live([db](std::uint32_t ref) { return Resolve(db, ref); }) ||
+                !Read(candidate, itemTable) || !FreeItem(db, candidate, itemTable, !hands[1 - side].active) ||
+                !NativeBody::WorldRoot(candidate, reader, item) ||
+                (hint.score = ReachableItem(db, candidate, targets.pose[side], item, pickupShapes[side],
                                             hint.position)) >= PickupMiss)
                 hint = {};
             else
-                pickupShapes[side].floor = OnBoard(hint.object) || FloorPickup(item, pickupShapes[side]);
+                pickupShapes[side].floor = OnBoard(candidate) || FloorPickup(item, pickupShapes[side]);
         }
         if (press) {
             pressed |= bit;
-            if (!hint.object || pickupShapes[side].floor)
+            if (!hint.item.object || pickupShapes[side].floor)
                 FindAirbornePickup(db, targets.pose[side], side, !hands[1 - side].active, now);
         }
-        if (!press || !hint.object)
+        if (!press || !hint.item.object)
             scan |= bit;
     }
     if (scan && (!pickupScan || now - pickupScan >= 120 || (scan & pressed))) {
         for (unsigned side = 0; side < 2; ++side)
             if (scan & (1u << side))
                 pickupHints[side] = {};
-        FindPickups(db, root, targets, scan, hands);
+        FindPickups(db, root, targets, scan, hands, (scan & pressed) != 0);
         pickupScan = now;
     }
     unsigned floorFocus = 0;
     for (unsigned side = 0; side < 2; ++side) {
         auto& hint = pickupHints[side];
-        if (!hint.object)
+        if (!hint.item.object)
             continue;
         if (pressed & (1u << side))
             pickupAttempt |= 1u << side;
@@ -4013,6 +4742,10 @@ unsigned Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip, bool 
         FinishInventorySelection(db, player, root, hands, targets, now);
     if (!busy)
         WeaponSight::Observe(db, player, now);
+    FitHeldOptics(db, player, hands, targets);
+    const auto opticalReleased =
+        gameplay ? FinishOpticalGrips(db, player, hands, targets, tracking, now, busy) : 0u;
+    reservedGrip |= opticalReleased;
     unsigned supplyMask = 0;
     for (unsigned side = 0; side < 2; ++side) {
         auto& hand = held[side];
@@ -4171,7 +4904,7 @@ unsigned Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip, bool 
         if (raw.grip <= .25f)
             hand.objectGrip = false;
         else if (!busy && raw.grip >= .65f && hand.grip.armed &&
-                 (pickupHints[side].object || (pickupAttempt & bit)))
+                 (pickupHints[side].item.object || (pickupAttempt & bit)))
             hand.objectGrip = true;
         // Give the same hand that owns the fore-end exclusive use of
         // its grip. A body probe can otherwise steal it on a later tick.
@@ -4272,16 +5005,17 @@ unsigned Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip, bool 
                 hand.item = item;
         } else if (event == GripEdge::Event::Press && !foreEnd && !hands[side].active &&
                    targets.trigger[side] < .2f) {
-            const auto candidate = pickupHints[side].object;
-            const bool aimedFloor = candidate && pickupShapes[side].floor && pose.basis.right.y < -.18f;
-            if ((candidate || (pickupAttempt & bit)) && (!nearStoredWeapon || aimedFloor)) {
+            const auto candidate = pickupHints[side].item;
+            const bool aimedFloor =
+                candidate.object && pickupShapes[side].floor && pose.basis.right.y < -.18f;
+            if ((candidate.object || (pickupAttempt & bit)) && (!nearStoredWeapon || aimedFloor)) {
                 mask |= bit;
                 H2HandLayout::Hand other;
-                if (candidate && H2HandLayout::ReadHand(image, player, 1 - side, reader, other))
+                if (candidate.object && H2HandLayout::ReadHand(image, player, 1 - side, reader, other))
                     hand.item = Pickup(db, player, side, candidate, pose, !other.active, targets.recenter);
                 if (hand.item.reference || hand.supply.item.reference) {
                     for (auto& hint : pickupHints)
-                        if (hint.object == candidate)
+                        if (hint.item == candidate)
                             hint = {};
                     H2HandLayout::ReadHand(image, player, side, reader, hands[side]);
                 } else {
@@ -4314,12 +5048,14 @@ unsigned Tick(std::uintptr_t player, bool gameplay, unsigned reservedGrip, bool 
     for (unsigned side = 0; side < 2; ++side) {
         const auto& hint = pickupHints[side];
         auto& caption = pickupCaptions[side];
-        if (pickupPlayer != player || hint.object != caption.object) {
+        if (pickupPlayer != player || hint.item.object != caption.object ||
+            hint.item.reference != pickupCaptionRefs[side]) {
             caption = {};
-            caption.object = hint.object;
+            caption.object = hint.item.object;
+            pickupCaptionRefs[side] = hint.item.reference;
             pickupCaptionSince[side] = now;
-            if (hint.object)
-                ItemCaption(db, hint.object, caption.name);
+            if (hint.item.object)
+                ItemCaption(db, hint.item.object, caption.name);
         }
         caption.position = hint.position;
     }
@@ -4335,15 +5071,27 @@ unsigned BodyGripMask() {
 unsigned SupplyGripMask() {
     return (held[0].supply.item.reference ? 1u : 0u) | (held[1].supply.item.reference ? 2u : 0u);
 }
-bool ReadHeldAmmo(unsigned side, HeldAmmo& out) {
+unsigned HeldVisualPropMask() {
+    return SupplyGripMask() | (opticMounts[0].mounted ? 1u : 0u) | (opticMounts[1].mounted ? 2u : 0u);
+}
+bool ReadHeldVisualProp(unsigned side, HeldVisualProp& out) {
     if (side > 1)
         return false;
     const auto& supply = held[side].supply;
     const auto db = Database();
     std::uintptr_t table = 0;
-    if (!supply.item.reference || !db || !FreeSupply(db, supply, table))
+    if (!db)
         return false;
-    out = {supply.item.object, playerOwner, supply.center, supply.palmClearance, units};
+    if (supply.item.reference && FreeSupply(db, supply, table)) {
+        out = {supply.item.object, playerOwner, supply.center, supply.palmClearance, units, true};
+        return true;
+    }
+    const auto& mount = opticMounts[side];
+    H2HandLayout::Hand hands[2];
+    if (!mount.mounted || !NativeHandsOf(playerOwner, hands) || !hands[side].active ||
+        hands[side].reference != mount.item.reference || !Owned(db, playerOwner, mount.item, table))
+        return false;
+    out = {mount.item.object, playerOwner, mount.center, 0.f, units, false, mount.binocular};
     return true;
 }
 bool NpcHasFirearm(std::uintptr_t actor) {
@@ -4358,8 +5106,12 @@ bool NpcHasFirearm(std::uintptr_t actor) {
                 return true;
     }
     bool armed = false;
-    VisitOwnedItems(db, actor, inventory + 0x122, [&](Item item) {
-        armed = NativeWeaponMath::WeaponClass(item.object, reader);
+    const auto list = nativeInventoryList ? H2InventoryAccess::List(image, inventoryProfile, actor, reader)
+                                          : inventory + H2InventoryAccess::listOffset;
+    if (!list)
+        return false;
+    VisitOwnedItems(db, actor, list, [&](Item item) {
+        armed = OwnedWeaponClass(item.object);
         return !armed;
     });
     return armed;
@@ -4536,6 +5288,14 @@ bool ImpactBody(std::uintptr_t actor, Vec3 point, Vec3 direction, float speed) {
 Stats Snapshot() {
     Stats result;
     result.boundaryExclusions = boundaryExclusions.load(std::memory_order_relaxed);
+    result.indexedPickups = worldIndexHooks;
+    result.indexedItems = indexedItems.load(std::memory_order_relaxed);
+    result.indexRebuilds = indexRebuilds.load(std::memory_order_relaxed);
+    result.pickupQueries = pickupQueries.load(std::memory_order_relaxed);
+    result.pickupQueryMicros = pickupQueryMicros.load(std::memory_order_relaxed);
+    result.inventoryListVerified = nativeInventoryList;
+    result.directInventoryReads = directInventoryReads.load(std::memory_order_relaxed);
+    result.messageInventoryReads = messageInventoryReads.load(std::memory_order_relaxed);
     for (unsigned side = 0; side < 2; ++side) {
         result.holsters[side] = publishedHolsters[side].load(std::memory_order_relaxed);
         result.stored[side] = holsterStores[side].load(std::memory_order_relaxed);

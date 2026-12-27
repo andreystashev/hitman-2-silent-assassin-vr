@@ -2,6 +2,7 @@
 #include "render/on12_frame_ipc.hpp"
 #include "render/on12_frame_objects.hpp"
 #include "shared/stereo_pair.hpp"
+#include "opaque_mono.hpp"
 #include <d3d11_4.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
@@ -30,8 +31,9 @@ struct OpaqueCopy {
     Object<ID3D11DeviceContext> deferred;
     Object<ID3D11VertexShader> vs;
     Object<ID3D11PixelShader> ps;
+    Object<ID3D11Buffer> cropConstants;
     bool Create(ID3D11Device* device) {
-        if (vs.p && ps.p)
+        if (vs.p && ps.p && cropConstants.p && deferred.p)
             return true;
         wchar_t system[MAX_PATH]{};
         if (!GetSystemDirectoryW(system, MAX_PATH))
@@ -41,11 +43,15 @@ struct OpaqueCopy {
         if (!dll)
             return false;
         auto compile = reinterpret_cast<decltype(&D3DCompile)>(GetProcAddress(dll, "D3DCompile"));
-        constexpr char text[] = "Texture2D<float4> image:register(t0);float4 VS(uint "
-                                "id:SV_VertexID):SV_POSITION{float2 p=float2((id<<1)&2,id&2);return "
-                                "float4(p*float2(2,-2)+float2(-1,1),0,1);}float4 PS(float4 "
-                                "p:SV_POSITION):SV_Target{return "
-                                "float4(image.Load(int3(int2(p.xy),0)).rgb,1);}";
+        constexpr char text[] =
+            "Texture2D<float4> image:register(t0);cbuffer Crop:register(b0){int4 source;int4 fit;};float4 "
+            "VS(uint "
+            "id:SV_VertexID):SV_POSITION{float2 p=float2((id<<1)&2,id&2);return "
+            "float4(p*float2(2,-2)+float2(-1,1),0,1);}float4 PS(float4 "
+            "p:SV_POSITION):SV_Target{"
+            "int2 q=int2(p.xy)-fit.xy;if(any(q<0)||any(q>=fit.zw))return float4(0,0,0,1);"
+            "[branch] if(all(source.zw==fit.zw))return float4(image.Load(int3(source.xy+q,0)).rgb,1);"
+            "return float4(image.Load(int3(source.xy+q*source.zw/fit.zw,0)).rgb,1);}";
         Object<ID3DBlob> vertex, pixel, errors;
         HRESULT hr = compile ? compile(text, sizeof(text) - 1, nullptr, nullptr, nullptr, "VS", "vs_4_0",
                                        D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, vertex.Put(), errors.Put())
@@ -59,6 +65,13 @@ struct OpaqueCopy {
         if (SUCCEEDED(hr))
             hr = device->CreatePixelShader(pixel->GetBufferPointer(), pixel->GetBufferSize(), nullptr,
                                            ps.Put());
+        if (SUCCEEDED(hr)) {
+            D3D11_BUFFER_DESC constants{};
+            constants.ByteWidth = 32;
+            constants.Usage = D3D11_USAGE_DEFAULT;
+            constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            hr = device->CreateBuffer(&constants, nullptr, cropConstants.Put());
+        }
         if (SUCCEEDED(hr))
             hr = device->CreateDeferredContext(0, deferred.Put());
         // Release compiler-owned blobs before unloading their implementation.
@@ -69,9 +82,15 @@ struct OpaqueCopy {
         return SUCCEEDED(hr);
     }
     bool Draw(ID3D11DeviceContext* immediate, ID3D11ShaderResourceView* source,
-              ID3D11RenderTargetView* target, unsigned width, unsigned height) {
+              ID3D11RenderTargetView* target, unsigned width, unsigned height, unsigned x = 0, unsigned y = 0,
+              OpaqueMono::Rect fit = {}) {
         auto* context = deferred.p;
         context->ClearState();
+        if (!fit.width || !fit.height)
+            fit = {0, 0, width, height};
+        const std::uint32_t crop[8] = {x, y, width, height, fit.x, fit.y, fit.width, fit.height};
+        context->UpdateSubresource(cropConstants.p, 0, nullptr, crop, 0, 0);
+        context->PSSetConstantBuffers(0, 1, &cropConstants.p);
         D3D11_VIEWPORT viewport{0, 0, float(width), float(height), 0, 1};
         context->RSSetViewports(1, &viewport);
         context->RSSetState(nullptr);
@@ -141,8 +160,16 @@ struct ImageLease {
         }
         ReleaseSlot(section->shared->slots[slotIndex], generation, used ? Free : Ready);
     }
-    bool Draw(ID3D11RenderTargetView* target, unsigned width, unsigned height) {
-        const bool drawn = opaque->Draw(context.p, srv.p, target, width, height);
+    bool Draw(ID3D11RenderTargetView* target, unsigned width, unsigned height, unsigned x = 0, unsigned y = 0,
+              OpaqueMono::Rect fit = {}) {
+        D3D11_TEXTURE2D_DESC desc{};
+        texture->GetDesc(&desc);
+        if (x > desc.Width || y > desc.Height || width > desc.Width - x || height > desc.Height - y)
+            return false;
+        if (fit.width &&
+            (fit.x > width || fit.y > height || fit.width > width - fit.x || fit.height > height - fit.y))
+            return false;
+        const bool drawn = opaque->Draw(context.p, srv.p, target, width, height, x, y, fit);
         used |= drawn;
         return drawn;
     }
@@ -198,18 +225,24 @@ struct Consumer {
     bool attempted = false;
     std::uint64_t seenFrame[2]{};
     DWORD seenTick[2]{};
-    bool Poll(DWORD gamePid, ID3D11Device* d, ID3D11DeviceContext* c, bool directUpload = false) {
+    bool Poll(DWORD gamePid, ID3D11Device* d, ID3D11DeviceContext* c, bool directUpload = false,
+              bool panels = false) {
         const auto now = GetTickCount();
         if (!shared && (!attempted || now - lastOpen >= 250)) {
             attempted = true;
             lastOpen = now;
             Open(gamePid, d, c, true, directUpload);
         }
+        const LONG own = LONG(GetCurrentProcessId());
+        if (shared && direct && capable && panels && Atomic(shared->consumerPid) == own &&
+            Atomic(shared->consumerPanelPid) != own)
+            InterlockedExchange(&shared->consumerPanelPid, own);
         return Tick();
     }
     ~Consumer() {
         if (shared && Atomic(shared->consumerPid) == LONG(GetCurrentProcessId())) {
             InterlockedExchange(&shared->consumerEnabled, 0);
+            InterlockedCompareExchange(&shared->consumerPanelPid, 0, GetCurrentProcessId());
             InterlockedCompareExchange(&shared->consumerPid, 0, GetCurrentProcessId());
         }
     }
@@ -255,6 +288,7 @@ struct Consumer {
             reason = "gpu_consumer_claim_failed";
             return false;
         }
+        InterlockedExchange(&shared->consumerPanelPid, 0);
         process.p = OpenProcess(PROCESS_DUP_HANDLE | SYNCHRONIZE, FALSE, pid);
         if (!process.p) {
             reason = "gpu_source_process_unavailable";
@@ -506,6 +540,57 @@ struct Consumer {
         seenFrame[eye] = expected.frameId;
         seenTick[eye] = expected.tick;
         metadata = expected;
+        return true;
+    }
+
+    struct Panel {
+        VRIPC::EyeMetadata meta{};
+        ID3D11Texture2D* texture = nullptr;
+        std::shared_ptr<ImageLease> lease;
+    };
+    bool ReadLatestPanel(DWORD minimumTick, Panel& out) {
+        if (!direct || !Tick())
+            return false;
+        const unsigned epoch = unsigned(Atomic(shared->cpuEpoch[0]));
+        const auto complete = ready->GetCompletedValue();
+        if (complete == UINT64_MAX) {
+            RequestCPU("gpu_source_device_removed");
+            return false;
+        }
+        unsigned selected = SlotCount;
+        VRIPC::EyeMetadata expected{};
+        for (unsigned i = 0; i < 2; ++i) {
+            auto& slot = shared->slots[i];
+            if (Atomic(slot.state) != Ready || slot.generation != generation ||
+                slot.transportEpoch != epoch || slot.eyeMask != 1u)
+                continue;
+            const auto meta = slot.metadata;
+            std::size_t bytes = 0;
+            if (!PanelKind(meta.poseValid) || !meta.frameId || meta.width != shared->width ||
+                meta.height != shared->height ||
+                !VRIPC::ImageBytes(meta.width, meta.height, meta.stride, bytes) ||
+                static_cast<LONG>(meta.tick - minimumTick) < 0 ||
+                (meta.frameId == seenFrame[0] && meta.tick == seenTick[0]))
+                continue;
+            if (selected == SlotCount || static_cast<LONG>(meta.tick - expected.tick) > 0 ||
+                (meta.tick == expected.tick && meta.frameId > expected.frameId)) {
+                selected = i;
+                expected = meta;
+            }
+        }
+        Panel panel;
+        if (selected == SlotCount ||
+            !Read(0, selected, epoch, expected, panel.texture, nullptr, &panel.lease, true) ||
+            panel.lease->generation != generation || epoch != unsigned(Atomic(shared->cpuEpoch[0])))
+            return false;
+        if (complete < panel.lease->value && FAILED(context4->Wait(ready.p, panel.lease->value))) {
+            RequestCPU("gpu_panel_wait_failed");
+            return false;
+        }
+        seenFrame[0] = expected.frameId;
+        seenTick[0] = expected.tick;
+        panel.meta = expected;
+        out = std::move(panel);
         return true;
     }
 

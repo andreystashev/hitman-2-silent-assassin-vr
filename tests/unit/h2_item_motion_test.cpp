@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <type_traits>
 
 namespace {
 unsigned checks = 0;
@@ -229,18 +230,26 @@ void TruckCargo() {
           "military truck recognizes feet on the cargo floor");
     Check(!truck.Passenger({200, 1, 0}) && !truck.Passenger({0, -85, 0}) && !truck.Passenger({0, 206, 0}),
           "the street, cab and roof do not trigger passenger controls");
-    Check(truck.Passenger({-23, 56, -101}) && !truck.Passenger({-23, 120, -101}),
+    Check(truck.Passenger({-23, 56, -101}) && truck.Passenger({-23, 120, -101}) &&
+              !truck.Passenger({-23, 185, -101}),
           "the raised ride origin stays on board while the upper volume does not board");
-    Check(PassengerButton("Crouch", true) == Override::Hold &&
-              PassengerButton("Run", false) == Override::Release &&
-              PassengerButton("RunToggle", true) == Override::Release &&
-              PassengerButton("Sneak", false) == Override::Release,
-          "forced passenger posture applies even after keyboard and controller release");
-    Check(PassengerButton("MoveUp", false) == Override::Stock &&
-              PassengerButton("MoveUp", true) == Override::Release &&
-              PassengerButton("MoveRight", true) == Override::Release &&
-              PassengerButton("Action", true) == Override::Stock,
-          "allow parked exits and leave interaction available throughout the ride");
+    CameraPose authored;
+    Vec3 half;
+    Check(
+        MilitaryVolume({129.67f, 196.78f, 397.47f}, authored, half) &&
+            !MilitaryVolume({263.f, 234.f, 411.f}, authored, half),
+        "the cargo-only template is reused for the matching military vehicle, excluding wide scenery groups");
+    Bed military;
+    const auto volume = VolumeWorld({{}, {1000, 0, 300}}, authored);
+    Check(FromBox(volume, half, military) && military.Passenger(Add(military.floor.position, {0, 48, 0})),
+          "a military vehicle without a separate mission cargo box still has its native bed");
+    CameraPose covered;
+    Vec3 coveredHalf;
+    Bed snowTruck;
+    Check(CoveredVolume({140.36f, 173.05f, 422.73f}, covered, coveredHalf) &&
+              FromBox(VolumeWorld({{}, {}}, covered), coveredHalf, snowTruck) &&
+              snowTruck.Passenger(Add(snowTruck.floor.position, {0, 48, 0})),
+          "the parked covered model inherits the same cargo volume as the moving truck");
     Drop item;
     const CameraPose wrist{{}, {23, 85, 16}};
     Check(Place(truck, wrist, {}, {-3, -4, -6}, {3, 4, 6}, item), "released cargo can settle on the bed");
@@ -283,6 +292,57 @@ void TrackedMelee() {
     Check(StaggerDuration(true, true) == StaggerDuration(false, false) &&
               StaggerDuration(true, false) < StaggerDuration(true, true),
           "a verified armed reaction gets the civilian interval with a short fallback for missing clips");
+    unsigned nativeTicks = 0;
+    AdvanceStaggerClock(100, 100, true, nativeTicks);
+    AdvanceStaggerClock(100, 612, true, nativeTicks);
+    AdvanceStaggerClock(612, 900, false, nativeTicks);
+    AdvanceStaggerClock(900, 1412, true, nativeTicks);
+    Check(StaggerMilliseconds(nativeTicks) == 1000,
+          "scaled native clock excludes paused and duplicate eye updates");
+    AdvanceStaggerClock(1412, 10, true, nativeTicks);
+    Check(StaggerMilliseconds(nativeTicks) == 1000, "clock reset does not complete a pending stagger");
+    AdvanceStaggerClock(0xfffffff0u, 0x10u, true, nativeTicks);
+    Check(nativeTicks == 1056, "native clock wrap advances normally");
+    struct RecordMemory {
+        std::uintptr_t owner = 0x2000, clip = 0x3000;
+        unsigned state = 1, id = 7;
+        bool Read(std::uintptr_t at, std::uintptr_t& v) const {
+            if (at == 0x1074) {
+                v = owner;
+                return true;
+            }
+            if (at == 0x1070) {
+                v = clip;
+                return true;
+            }
+            if (at == 0x1044) {
+                v = state;
+                return true;
+            }
+            if (at == 0x1048) {
+                v = id;
+                return true;
+            }
+            return false;
+        }
+    } record;
+    const auto playback = [&](auto at, auto& v) {
+        std::uintptr_t value = 0;
+        if (!record.Read(at, value))
+            return false;
+        v = static_cast<std::remove_reference_t<decltype(v)>>(value);
+        return true;
+    };
+    Check(LiveStaggerRecord(0x1000, 0x2000, 0x3000, 7, playback), "native active record can be reused");
+    record.owner = 0x4000;
+    Check(!LiveStaggerRecord(0x1000, 0x2000, 0x3000, 7, playback),
+          "recycled record owned by another NPC is refused");
+    record.owner = 0x2000;
+    record.state = 0xffffffffu;
+    Check(!LiveStaggerRecord(0x1000, 0x2000, 0x3000, 7, playback), "expired native record is refused");
+    record.state = 1;
+    record.id = 8;
+    Check(!LiveStaggerRecord(0x1000, 0x2000, 0x3000, 7, playback), "replaced native animation ID is refused");
     Gesture motion;
     Stroke stroke;
     for (const Vec3 direction :
@@ -363,6 +423,13 @@ void TrackedMelee() {
               Length(Subtract(stroke.to.tip, stroke.from.tip)) > 4.f,
           "short deliberate muzzle strikes sweep the muzzle");
     motion.Reset();
+    Check(HandContact(Tool::Prop) && Blunt(Tool::Prop) && !Cutting(Tool::Prop) && !Bare(Tool::Prop),
+          "held mission props use the nonlethal hand contact route");
+    Check(!motion.Step(sample(700, {}), 100, stroke, Tool::Prop) &&
+              !motion.Step(sample(730, {.020f, 0, 0}), 100, stroke, Tool::Prop) &&
+              motion.Step(sample(756, {.062f, 0, 0}), 100, stroke, Tool::Prop) && stroke.from.base.x == 0.f,
+          "a held prop needs a deliberate swing and retains the initial hand sweep");
+    motion.Reset();
     Check(!motion.Step(sample(700, {}), 100, stroke, Tool::Palm) &&
               !motion.Step(sample(730, {.020f, 0, 0}), 100, stroke, Tool::Palm) &&
               motion.Step(sample(760, {.055f, 0, 0}), 100, stroke, Tool::Palm),
@@ -402,6 +469,23 @@ void TrackedMelee() {
 } // namespace
 
 int main() {
+    using H2ItemMotion::PickupIndexFresh;
+    const H2ItemMotion::EntityReference oldPickup{100, 0x12000}, newPickup{200, 0x12000};
+    const auto resolvePickup = [](std::uint32_t reference) -> std::uintptr_t {
+        return reference == 200 ? 0x12000 : 0;
+    };
+    Check(!oldPickup.Live(resolvePickup) && newPickup.Live(resolvePickup) && !(oldPickup == newPickup),
+          "a recycled native address cannot inherit the previous grip candidate or caption");
+    Check(PickupIndexFresh(true, 1000, 1119, 8, 8, true) && !PickupIndexFresh(true, 1000, 1120, 8, 8, true),
+          "a grip uses a recently reconciled index and rescans when necessary");
+    Check(PickupIndexFresh(true, 1000, 2499, 8, 8, false) && !PickupIndexFresh(true, 1000, 2500, 8, 8, false),
+          "periodic reconciliation catches changes outside the native attachment path");
+    Check(!PickupIndexFresh(true, 1000, 1001, 8, 9, false) &&
+              !PickupIndexFresh(false, 1000, 1001, 8, 8, false) &&
+              !PickupIndexFresh(true, 0, 1001, 8, 8, false),
+          "mutation, unsupported profile and mission reset require a fresh walk");
+    Check(PickupIndexFresh(true, 0xfffffff0u, 20, 8, 8, true),
+          "index age survives the system tick wraparound");
     using namespace H2ItemMotion;
     WeaponSight();
     TruckCargo();
@@ -530,7 +614,21 @@ int main() {
                       .001f &&
                   Dot(supply.basis.up, wrist.basis.up) == (side ? 1.f : -1.f),
               "stock supply mesh clears palm depth and follows either wrist with a mirrored thumb axis");
+        const auto optic = OpticHandPose(wrist, boxCenter, 100.f, side);
+        Check(ValidatePose(optic, .05f) &&
+                  Length(Subtract(PickupWorld(optic, boxCenter),
+                                  PickupWorld(wrist, {13.3f, side ? 3.f : -3.f, 2.2f}))) < .001f,
+              "optical mesh stays near the fingertips and the mirrored thumb rather than the cuff");
     }
+    CameraPose leftNative = wrist;
+    leftNative.position = PickupWorld(wrist, {7.76f, .20f, -4.41f});
+    const auto fixedBino = BinocularHandPose(wrist, leftNative, 100.f, 0);
+    Check(Length(Subtract(fixedBino.position, PickupWorld(wrist, {7.76f, .20f, 4.41f}))) < .001f &&
+              Dot(fixedBino.basis.forward, leftNative.basis.forward) > .999f,
+          "mirror the native left binocular palm depth while preserving its authored orientation");
+    Check(Length(Subtract(BinocularHandPose(wrist, leftNative, 100.f, 1).position, leftNative.position)) <
+              .001f,
+          "leave the stock right binocular attachment untouched");
     wrist = {};
     Motion motion;
     const CameraPose item{{}, {115.f, 120.f, -16.f}};

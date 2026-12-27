@@ -16,6 +16,7 @@ constexpr std::uint32_t InventorySelected = 0x800;
 constexpr std::uint32_t InventoryCarousel = 0x1000;
 constexpr std::uint32_t LeftMagazineRelease = 0x2000;
 constexpr std::uint32_t PhysicalReload = 0x4000;
+// Retired passenger posture flags. Reserved for compatibility with older peers.
 constexpr std::uint32_t TruckPassenger = 0x8000;
 constexpr std::uint32_t TruckLocked = 0x10000;
 constexpr unsigned ActionRows = 7, ActionCaptionLength = 160;
@@ -132,7 +133,12 @@ enum ControlBits : unsigned {
     FloorMenu = 32,
     PreviewInventory = 64,
     WristInventory = 128,
-    WristHud = 256
+    WristHud = 256,
+    OpticForward = 512,
+    OpticBack = 1024,
+    OpticLeft = 2048,
+    OpticRight = 4096,
+    OpticRun = 8192
 };
 static_assert(sizeof(Actions) == 2268 && sizeof(Frame) == 2340 && sizeof(Shared) == 2424,
               "Native UI wire layout");

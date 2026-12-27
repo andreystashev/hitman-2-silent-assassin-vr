@@ -28,8 +28,9 @@ struct alignas(64) Shared {
     volatile LONG cpuEpoch[2]; // CPU publication invalidates earlier GPU slots.
     Backend backend;           // Previously zeroed padding. Zero remains the On12 producer.
     LUID consumerAdapter;
-    volatile LONG consumerBgrxPid; // Zero for consumers that only accept BGRA.
-    std::uint8_t reserved[32];     // Explicit padding: pack(8) caps member alignment.
+    volatile LONG consumerBgrxPid;  // Zero for consumers that only accept BGRA.
+    volatile LONG consumerPanelPid; // Opt-in for monoscopic GPU frames (including stock-menu crop).
+    std::uint8_t reserved[28];      // Explicit padding: pack(8) caps member alignment.
     Slot slots[SlotCount];
 };
 struct Header {
@@ -42,10 +43,14 @@ struct Header {
 static_assert(sizeof(Slot) == 128 && offsetof(Slot, metadata) == 24, "GPU slot ABI");
 static_assert(offsetof(Shared, slots) == 192 && sizeof(Shared) == 704, "GPU mapping ABI");
 static_assert(offsetof(Shared, backend) == 144 && offsetof(Shared, consumerAdapter) == 148 &&
-                  offsetof(Shared, consumerBgrxPid) == 156,
+                  offsetof(Shared, consumerBgrxPid) == 156 && offsetof(Shared, consumerPanelPid) == 160,
               "GPU transport extensions share the existing header padding");
 inline void Name(wchar_t* out, std::size_t count, DWORD pid) {
     swprintf(out, count, L"Local\\Hitman2VR-On12-%lu", pid);
+}
+inline bool PanelKind(std::uint32_t kind) {
+    return kind == VRIPC::kUiFrame || kind == VRIPC::kScopeFrame || kind == VRIPC::kContextFrame ||
+           kind == VRIPC::kGpuStockMenuFrame;
 }
 inline bool Compatible(const Shared* p, DWORD pid) {
     return p && p->magic == Magic && p->version == Version && p->bytes == sizeof(Shared) && p->gamePid == pid;

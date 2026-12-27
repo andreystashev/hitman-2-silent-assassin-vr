@@ -8,6 +8,17 @@
 namespace H2ItemMotion {
 using namespace NativeCameraMath;
 
+struct EntityReference {
+    std::uint32_t reference = 0;
+    std::uintptr_t object = 0;
+    template <class Resolve> bool Live(Resolve resolve) const {
+        return reference && object && resolve(reference) == object;
+    }
+    bool operator==(const EntityReference& other) const {
+        return reference == other.reference && object == other.object;
+    }
+};
+
 struct GripEdge {
     enum class Event { None, Press, Release };
     bool armed = false, down = false;
@@ -302,6 +313,13 @@ inline float ReachScore(const CameraPose& wrist, Vec3 item, float unitsPerMetre)
 constexpr float PickupMiss = 2.f;
 constexpr float DirectPickupReach = .36f;
 constexpr float FloorPickupReach = 1.75f;
+inline bool PickupIndexFresh(bool mutationHooks, std::uint32_t indexedAt, std::uint32_t now,
+                             std::uint32_t indexedRevision, std::uint32_t worldRevision, bool force) {
+    constexpr std::uint32_t reconciliationMs = 1500, pressRefreshMs = 120;
+    if (!mutationHooks || !indexedAt || indexedRevision != worldRevision)
+        return false;
+    return now - indexedAt < (force ? pressRefreshMs : reconciliationMs);
+}
 inline bool AtFloor(float height) {
     return std::isfinite(height) && height >= -.45f && height <= .28f;
 }
@@ -390,6 +408,31 @@ inline CameraPose SupplyHandPose(const CameraPose& wrist, Vec3 center, float pal
     const auto palm = PickupWorld(wrist, {.108f * units, 0.f, .022f * units + palmClearance});
     held.position = Subtract(palm, PickupWorld(held, center));
     return held;
+}
+// Optics rest between the thumb and the fingers; their body must clear
+// the cuff. Both wrists have mirrored thumb axes.
+inline CameraPose OpticHandPose(const CameraPose& wrist, Vec3 center, float units, unsigned side,
+                                const Basis* nativeBasis = nullptr) {
+    auto pose = SupplyHandPose(wrist, center, 0.f, units, side);
+    const float thumb = side ? 1.f : -1.f;
+    const auto palm = Add(PickupWorld(pose, center), Add(Scale(wrist.basis.right, .025f * units),
+                                                         Scale(wrist.basis.up, thumb * .030f * units)));
+    if (nativeBasis && ValidateBasis(*nativeBasis, .05f))
+        pose.basis = *nativeBasis;
+    pose.position = {};
+    pose.position = Subtract(palm, PickupWorld(pose, center));
+    return pose;
+}
+// The native binocular marker is authored for the right glove. The left
+// attachment preserves the model axes but puts its origin on the back side
+// of the hand. Mirror just that signed palm-normal displacement.
+inline CameraPose BinocularHandPose(const CameraPose& wrist, CameraPose native, float units, unsigned side) {
+    if (side || !ValidatePose(wrist, .05f) || !ValidatePose(native, .05f))
+        return native;
+    const float depth = Dot(Subtract(native.position, wrist.position), wrist.basis.forward);
+    if (depth < 0.f && depth > -.20f * units)
+        native.position = Subtract(native.position, Scale(wrist.basis.forward, 2.f * depth));
+    return native;
 }
 inline float PickupBox(const CameraPose& wrist, const CameraPose& item, Vec3 low, Vec3 high,
                        float unitsPerMetre, bool floor, Vec3& point) {

@@ -176,33 +176,6 @@ void ImmersiveGrips() {
     Check(!out.keys['E'] && !out.keys[Shift] && !out.leftMouse && !out.rightMouse,
           "native hand grips cannot double-confirm or close inventory");
 }
-void TruckPassenger() {
-    Fixture f;
-    f.Step(100);
-    f.in.buttons = LThumb;
-    Check(f.Step(120).keys[Shift], "running before boarding");
-    f.in.buttons = B;
-    f.in.leftY = 1.f;
-    f.in.truckPassenger = f.in.truckLocked = true;
-    auto out = f.Step(145);
-    Check(out.keys[Control] && !out.keys[Shift] && !out.keys['W'] && !out.keys[Space],
-          "truck ride cancels sprint, stick and posture toggles");
-    f.in.buttons = ActionButton;
-    out = f.Step(195);
-    Check(out.keys[Control] && out.keys['E'] && !out.keys[Space],
-          "a seated passenger can still use native actions");
-    f.in.buttons = 0;
-    f.in.leftY = 0;
-    f.in.truckLocked = false;
-    f.Step(220);
-    f.in.leftY = -1.f;
-    out = f.Step(240);
-    Check(out.keys['S'] && out.keys[Control] && !out.keys[Shift], "a stopped truck allows a low exit");
-    f.in.truckPassenger = false;
-    out = f.Step(270);
-    Check(out.keys['S'] && !out.keys[Control] && !out.keys[Space] && !out.keys[Shift],
-          "unboarding restores normal walking");
-}
 void SprintPostureAndDragging() {
     Fixture sneak;
     sneak.Step(100);
@@ -518,15 +491,16 @@ void OpticalControls() {
     for (bool rifle : {false, true}) {
         Fixture f;
         f.in.opticalRifle = rifle;
+        f.in.opticalMobile = true;
         f.in.nativeUiRoot = 0x1234;
         f.Step(100, Context::Optic);
         f.in.rightY = 1;
         f.in.leftY = 1;
         f.in.rightTrigger = 1;
         auto out = f.Step(117, Context::Optic);
-        Check(out.wheel == 1 && !out.menuStep && !out.menuPan && !out.keys['W'] && !out.leftMouse &&
+        Check(out.wheel == 1 && !out.menuStep && !out.menuPan && out.keys['W'] && !out.leftMouse &&
                   !out.rightMouse,
-              "optical RS up uses verified native wheel zoom without map, walking or inventory clicks");
+              "optical RS up zooms while LS moves without map or inventory clicks");
         Check(out.fire[1] == rifle && !out.fire[0],
               "only a verified scoped firearm retains right trigger fire; binoculars never fire");
         f.in.rightY = 0;
@@ -542,9 +516,23 @@ void OpticalControls() {
         Check(!f.Step(185, Context::Optic).opticExit,
               "held optical Back cannot repeatedly toggle or reopen the view");
         out = f.Step(202, Context::Game);
-        Check(!out.fire[1] && !out.keys[Escape],
-              "held optical trigger/Back cannot leak on return to gameplay");
+        Check(out.keys['W'] && !out.fire[1] && !out.keys[Escape],
+              "walking continues immediately after the optic exits while trigger and Back rearm safely");
     }
+    Fixture enter;
+    enter.Step(100);
+    enter.in.leftY = 1;
+    enter.Step(116);
+    enter.in.opticalMobile = true;
+    Check(enter.Step(132, Context::Optic).keys['W'], "held movement survives entry to a binocular view");
+    enter.in.opticalMobile = false;
+    Check(enter.Step(148, Context::Game).keys['W'], "held movement survives lowering the binoculars");
+    Fixture keyhole;
+    keyhole.Step(100);
+    keyhole.Step(116, Context::Optic);
+    keyhole.in.leftY = 1;
+    Check(!keyhole.Step(132, Context::Optic).keys['W'] && !keyhole.Step(148, Context::Game).keys['W'],
+          "a keyhole retains the scripted movement boundary and neutral rearm");
 }
 void ThumbRecenter() {
     Fixture f;
@@ -1088,7 +1076,6 @@ int main() {
     ReloadCrouchSprintAndGripAliases();
     NativeReloadOwnership();
     ImmersiveGrips();
-    TruckPassenger();
     SprintPostureAndDragging();
     UnifiedNativeMenus();
     NativeMapZoom();

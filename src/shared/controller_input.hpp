@@ -51,9 +51,8 @@ struct Input {
     bool postureValid = false, sneaking = false, crouching = false;
     bool dragging = false;                             // Fresh, validated native body-drag state.
     std::uint32_t nativeUiRoot = 0, nativeUiState = 0; // Native window/panel identity, not hovered focus.
-    bool opticalRifle = false;
+    bool opticalRifle = false, opticalMobile = false;
     bool leftMagazineRelease = false;
-    bool truckPassenger = false, truckLocked = false;
     std::uint32_t bodyTurnTick = 0, bodyTurnSequence = 0;
 };
 struct Settings {
@@ -181,13 +180,18 @@ class Mapper {
         }
         const float dt = initialized_ ? std::min(50.f, float(now - lastTick_)) : 0.f;
         const bool listTransition = initialized_ && GameList(context_) && GameList(context);
+        const bool mobileOptic = context == Context::Optic && (raw.opticalMobile || raw.opticalRifle);
+        const bool continuousMovement =
+            initialized_ && ((context_ == Context::Game && mobileOptic) ||
+                             (opticMobile_ && (context == Context::Game || mobileOptic)));
         const bool interfaceChanged = initialized_ && !GameList(context) &&
                                       (raw.nativeUiRoot != uiRoot_ || raw.nativeUiState != uiState_ ||
                                        settings.nativeMenus != nativeMenus_);
         if (!initialized_ || (context_ != context && !listTransition) || interfaceChanged) {
             blockedButtons_ = raw.buttons;
             blockedAnalog_ = AnalogButtons(raw, settings.trigger);
-            leftBlocked_ = std::hypot(raw.leftX, raw.leftY) > settings.deadzone;
+            if (!continuousMovement)
+                leftBlocked_ = std::hypot(raw.leftX, raw.leftY) > settings.deadzone;
             rightBlocked_ = std::hypot(raw.rightX, raw.rightY) > settings.deadzone;
             vertical_.Reset();
             horizontal_.Reset();
@@ -231,18 +235,12 @@ class Mapper {
         uiState_ = raw.nativeUiState;
         nativeMenus_ = settings.nativeMenus;
         context_ = context;
+        opticMobile_ = mobileOptic;
         lastTick_ = now;
         blockedButtons_ &= raw.buttons;
         const auto analog = AnalogButtons(raw, settings.trigger);
         blockedAnalog_ &= analog;
-        if (raw.truckPassenger) {
-            posture_.Reset();
-            blockedButtons_ |= raw.buttons & B;
-            if (raw.truckLocked)
-                leftBlocked_ = true;
-        }
-        const bool nativeRunBlocked =
-            raw.truckPassenger || raw.dragging || (raw.postureValid && (raw.sneaking || raw.crouching));
+        const bool nativeRunBlocked = raw.dragging || (raw.postureValid && (raw.sneaking || raw.crouching));
         if (nativeRunBlocked) {
             sprintLatched_ = false;
             // A held sprint control cannot become a new run request when the
@@ -290,6 +288,14 @@ class Mapper {
             menuDirection_ = MenuDirection(0, input.rightY, settings.menuThreshold, menuDirection_);
             if (vertical_.Event(menuDirection_, now))
                 result.wheel = menuDirection_ == 2 ? 1 : -1;
+            if (mobileOptic) {
+                Movement(input, settings, result);
+                const bool sprint = (input.buttons & LThumb) != 0;
+                if (!nativeRunBlocked && sprint && !sprintButton_)
+                    sprintLatched_ = !sprintLatched_;
+                sprintButton_ = sprint;
+                result.keys[Shift] = !nativeRunBlocked && sprintLatched_;
+            }
             if (input.opticalRifle) {
                 result.keys['R'] = !settings.nativeReload && reload_.Step((input.buttons & A) != 0, now);
                 result.fire[1] = rightTrigger && !exit;
@@ -382,23 +388,8 @@ class Mapper {
             } else {
                 actionRepeat_.Reset();
                 actionDirection_ = 0;
-                float x = input.leftX, y = input.leftY;
-                const bool movementReady = !settings.movementHeadRelative ||
-                                           (input.movementYawValid && std::isfinite(input.movementYaw));
-                if (movementReady && !(input.truckPassenger && input.truckLocked) &&
-                    std::hypot(x, y) > settings.deadzone && !menuButton) {
-                    if (settings.movementHeadRelative) {
-                        const float sine = std::sin(input.movementYaw), cosine = std::cos(input.movementYaw);
-                        const float bodyX = x * cosine + y * sine;
-                        y = y * cosine - x * sine;
-                        x = bodyX;
-                    }
-                    const float edge = std::hypot(x, y) * .38268343f;
-                    result.keys['W'] = y > edge;
-                    result.keys['S'] = y < -edge;
-                    result.keys['A'] = x < -edge;
-                    result.keys['D'] = x > edge;
-                }
+                if (!menuButton)
+                    Movement(input, settings, result);
                 result.keys['R'] = !settings.nativeReload && reload_.Step((input.buttons & A) != 0, now);
                 const auto posture = posture_.Step((input.buttons & B) != 0, now, input.postureValid,
                                                    input.sneaking, input.crouching);
@@ -445,10 +436,6 @@ class Mapper {
                     result.mouseY = -StickSpeed(input.rightY, settings.deadzone) * settings.mouseSensitivity *
                                     settings.rightStickTurnScale * (dt / 16.6f);
             }
-            // Stay low during the ride, even while selecting a native action.
-            // When parked and unlocked, the stick can still reach the exit.
-            if (input.truckPassenger)
-                result.keys[Control] = true;
         } else {
             if (settings.nativeMenus && context != Context::Inventory) {
                 const bool mapCanvas = context == Context::Map && !(input.nativeUiState & 0x300u);
@@ -567,6 +554,7 @@ class Mapper {
         lastTick_ = blockedButtons_ = blockedAnalog_ = thumbStarted_ = immersiveGrips_ = 0;
         leftBlocked_ = rightBlocked_ = thumbDown_ = thumbConsumed_ = sprintButton_ = sprintLatched_ = false;
         actionListHeld_ = false;
+        opticMobile_ = false;
         briefingConfirmHeld_ = false;
         menuBackHeld_ = menuZoomHeld_ = menuZoomInHeld_ = false;
         menuTabHeld_ = 0;
@@ -597,6 +585,24 @@ class Mapper {
   private:
     H2BodyTurn::Servo bodyServo_;
     static bool GameList(Context context) { return context == Context::Game || context == Context::Actions; }
+    static void Movement(const Input& input, const Settings& settings, Output& result) {
+        float x = input.leftX, y = input.leftY;
+        const bool ready =
+            !settings.movementHeadRelative || (input.movementYawValid && std::isfinite(input.movementYaw));
+        if (!ready || std::hypot(x, y) <= settings.deadzone)
+            return;
+        if (settings.movementHeadRelative) {
+            const float sine = std::sin(input.movementYaw), cosine = std::cos(input.movementYaw);
+            const float bodyX = x * cosine + y * sine;
+            y = y * cosine - x * sine;
+            x = bodyX;
+        }
+        const float edge = std::hypot(x, y) * .38268343f;
+        result.keys['W'] = y > edge;
+        result.keys['S'] = y < -edge;
+        result.keys['A'] = x < -edge;
+        result.keys['D'] = x > edge;
+    }
     static std::uint32_t AnalogButtons(const Input& input, float threshold) {
         return (input.leftTrigger > threshold ? 1u : 0u) | (input.rightTrigger > threshold ? 2u : 0u) |
                (input.leftGrip > threshold ? 4u : 0u) | (input.rightGrip > threshold ? 8u : 0u);
@@ -618,7 +624,7 @@ class Mapper {
     }
     bool initialized_ = false, leftBlocked_ = false, rightBlocked_ = false;
     bool thumbDown_ = false, thumbConsumed_ = false, sprintButton_ = false, sprintLatched_ = false;
-    bool actionListHeld_ = false;
+    bool actionListHeld_ = false, opticMobile_ = false;
     bool briefingConfirmHeld_ = false;
     bool menuBackHeld_ = false, menuZoomHeld_ = false, menuZoomInHeld_ = false;
     std::uint32_t menuTabHeld_ = 0;

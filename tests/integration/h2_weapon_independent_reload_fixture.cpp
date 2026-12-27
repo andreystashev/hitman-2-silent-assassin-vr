@@ -8,7 +8,7 @@
 namespace Fixture {
 unsigned checks = 0, starts[2]{}, stops[2]{}, targetCalls[2]{};
 std::uintptr_t base = 0, player = 0, items[2]{}, aligns[2]{}, controller = 0, action = 0;
-std::uintptr_t types[2]{};
+std::uintptr_t types[2]{}, partRefs[4]{};
 unsigned diagnosticLogs = 0, startsBeforeLog = 0;
 char diagnosticLine[1200]{};
 unsigned reloads[2]{};
@@ -35,13 +35,14 @@ unsigned Side(void* self) {
     return reinterpret_cast<std::uintptr_t>(self) == items[0] ? 0u : 1u;
 }
 std::uintptr_t __attribute__((thiscall)) Resolve(void*, std::uint32_t ref) {
-    return ref == 100   ? items[0]
-           : ref == 101 ? items[1]
-           : ref == 200 ? aligns[0]
-           : ref == 201 ? aligns[1]
-           : ref == 300 ? types[0]
-           : ref == 301 ? types[1]
-                        : 0;
+    return ref == 100                ? items[0]
+           : ref == 101              ? items[1]
+           : ref == 200              ? aligns[0]
+           : ref == 201              ? aligns[1]
+           : ref == 300              ? types[0]
+           : ref == 301              ? types[1]
+           : ref >= 400 && ref < 404 ? partRefs[ref - 400]
+                                     : 0;
 }
 void DiagnosticLog(const char* message) {
     ++diagnosticLogs;
@@ -640,6 +641,15 @@ int main() {
     Put(setReserve + 13, setCode);
     Jump(setReserve, reinterpret_cast<void*>(&Debit));
     Put(setLoaded, loadedCode);
+    // Run the actual native chamber setter body, including its virtual
+    // empty-magazine check, using the fixture's owned weapon.
+    constexpr unsigned char countCode[] = {0x8b, 0x81, 0x96, 0, 0, 0, 0xc3};
+    constexpr unsigned char chamberCode[] = {0x56, 0x8b, 0xf1, 0x8b, 0x06, 0xff, 0x90, 0x38, 0x03, 0,
+                                             0,    0x85, 0xc0, 0x74, 0x0a, 0x8a, 0x4c, 0x24, 0x08, 0x88,
+                                             0x8e, 0xee, 0,    0,    0,    0x5e, 0xc2, 4,    0};
+    Put(base + 0x76f10, countCode);
+    Put(base + 0x76f80, chamberCode);
+    Put(table + 0x334, base + 0x76f80);
     Put(db + 0xad8, db + 0x3400);
     {
         // A pair of holstered rifles need not have a corresponding ammo box.
@@ -944,13 +954,159 @@ int main() {
     physical.ejectAt[1] = GetTickCount();
     leftRunning = items[0];
     rightReloadRunning = items[1];
+    aim.hand[0].active = true;
+    aim.hand[0].weapon = items[0];
+    geometryPlayer = Fixture::player;
+    geometryTick = GetTickCount();
     NativeWeapon::MissionRestarted();
     Check(!physical.held[0] && !physical.claimed && !physical.ejectAt[1] && !leftRunning &&
               !rightReloadRunning && !physicalFrame.shellCount && !NativeWeapon::PhysicalPartsActive(),
           "restart invalidates both hands and published geometry");
+    Check(!aim.hand[0].active && !aim.hand[0].weapon && !geometryPlayer && !geometryTick,
+          "restart invalidates cached aim and geometry ownership even when native addresses are reused");
     auto* rebuilt = NativeWeapon::Gun(items[0], 100);
     Check(rebuilt && !rebuilt->state.Detached() && rebuilt->magazine.entity == base + 0x30200,
           "identical post-restart item handles resolve the new magazine in the weapon");
+    // A break-action reload must refresh the native cylinder/barrel and
+    // release lever when the game has rebuilt the geometry tree.
+    {
+        const auto root = base + 0x30000, clip = root + 0x100;
+        const auto action = root + 0x500, hinge = root + 0x680;
+        const auto actionEntity = root + 0x580, hingeEntity = root + 0x700;
+        Put(clip + 0x60, action);
+        Put(action + 0x60, hinge);
+        const CameraPose local{roots[0].basis, {}};
+        Put(action, local);
+        Put(hinge, local);
+        Put(action + 0x50, root);
+        Put(hinge + 0x50, root);
+        Put(action + 0x54, actionEntity);
+        Put(hinge + 0x54, hingeEntity);
+        Put(actionEntity, table);
+        Put(hingeEntity, table);
+        Put(actionEntity + 8, action);
+        Put(hingeEntity + 8, hinge);
+        Put(actionEntity + 4, root + 0x780);
+        Put(hingeEntity + 4, root + 0x800);
+        Put(root + 0x780, "Bolt");
+        Put(root + 0x800, "Release");
+        PhysicalGun breakGun;
+        breakGun.item = items[0];
+        breakGun.breakAction = true;
+        breakGun.breech.capacity = 2;
+        breakGun.breech.Observe(1);
+        breakGun.breech.open = true;
+        NativeWeapon::RefreshMagazine(breakGun);
+        Check(breakGun.magazine.entity == base + 0x30200 && breakGun.action.entity == actionEntity &&
+                  breakGun.hinge.entity == hingeEntity && breakGun.breech.open &&
+                  breakGun.breech.Loaded() == 1,
+              "break-action rebinding preserves the live shell and opening state");
+    }
+    // The original engine may retain a template part beside its live clone.
+    // Changing the clone reference must rebind a cached gun in either hand.
+    {
+        const auto root = base + 0x30000, clip = root + 0x100, oldClip = root + 0x200;
+        const auto action = root + 0x500, hinge = root + 0x680;
+        const auto actionEntity = root + 0x580, hingeEntity = root + 0x700;
+        const auto clone = root + 0x880, cloneEntity = root + 0x900;
+        Put(hinge + 0x60, clone);
+        Put(clone, CameraPose{roots[0].basis, {}});
+        Put(clone + 0x50, root);
+        Put(clone + 0x54, cloneEntity);
+        Put(clone + 0x68, 0x20u);
+        Put(cloneEntity, table);
+        Put(cloneEntity + 4, root + 0x300);
+        Put(cloneEntity + 8, clone);
+        Put(action + 0x68, 0x20u);
+        Put(hinge + 0x68, 0x20u);
+        Put(root + 0x780, "Slide");
+        Put(root + 0x800, "Slide");
+        partRefs[0] = oldClip;
+        partRefs[1] = cloneEntity;
+        partRefs[2] = actionEntity;
+        partRefs[3] = hingeEntity;
+        nativePartRefsVerified = true;
+        Put(items[0] + 0xdb, 403u);
+        Put(items[0] + 0xdf, 401u);
+        rebuilt->barrett = true;
+        rebuilt->state.Ejected();
+        Check(NativeWeapon::Gun(items[0], 100) == rebuilt && rebuilt->magazine.entity == cloneEntity &&
+                  rebuilt->alternateMagazine == oldClip && rebuilt->action.entity == hingeEntity &&
+                  rebuilt->alternateAction == actionEntity && rebuilt->state.Detached(),
+              "native clip and slide clones win over template duplicates while preserving reload state");
+        Put(items[0] + 0xdb, 402u);
+        Put(items[0] + 0xdf, 400u);
+        Check(NativeWeapon::Gun(items[0], 100) == rebuilt && rebuilt->magazine.entity == oldClip &&
+                  rebuilt->alternateMagazine == cloneEntity && rebuilt->action.entity == actionEntity &&
+                  rebuilt->state.Detached(),
+              "new clone references on the same weapon rebind both moving parts");
+        partRefs[1] = base + 0x31200;
+        Put(items[0] + 0xdf, 401u);
+        Check(NativeWeapon::Gun(items[0], 100) == rebuilt && rebuilt->magazine.entity == oldClip,
+              "a native reference to another weapon cannot select its magazine");
+        Put(hinge + 0x60, std::uintptr_t(0));
+        Check(NativeWeapon::Gun(items[0], 100, true) == rebuilt && !rebuilt->alternateMagazine &&
+                  rebuilt->state.Detached(),
+              "re-equipping refreshes the tree even when its root and native references stay unchanged");
+        rebuilt->pistol = true;
+        rebuilt->barrett = false;
+        const auto rest = rebuilt->action.local;
+        CameraPose locked = rest;
+        locked.position.z -= 3.2f;
+        Put(action, locked);
+        rebuilt->slideLocked = rebuilt->slideControlled = true;
+        NativeWeapon::RefreshMagazine(*rebuilt);
+        Check(rebuilt->action.entity == actionEntity &&
+                  std::fabs(rebuilt->action.local.position.z - rest.position.z) < .001f,
+              "refresh while the pistol slide is held open preserves its neutral pose");
+        // A fresh live clone may already be locked. Resolve its neutral
+        // position against the identical authored slide mesh.
+        const auto model = base + 0x34000, modelRoot = model + 0x100, modelSlide = model + 0x200,
+                   modelEntity = model + 0x300;
+        Put(model, table);
+        Put(model + 8, modelRoot);
+        Put(model + 0x50, modelSlide);
+        Put(modelRoot + 0x54, model);
+        Put(modelSlide, rest);
+        Put(modelSlide + 0x50, modelRoot);
+        Put(modelSlide + 0x54, modelEntity);
+        Put(modelSlide + 0x68, 0x20u);
+        Put(modelEntity, table);
+        Put(modelEntity + 8, modelSlide);
+        Put(modelEntity + 4, root + 0x780);
+        PhysicalGun freshPistol;
+        freshPistol.item = items[0];
+        freshPistol.pistol = true;
+        NativeWeapon::RefreshMagazine(freshPistol, model);
+        Check(freshPistol.actionNeutralVerified && freshPistol.action.entity == actionEntity &&
+                  std::fabs(freshPistol.action.local.position.z - rest.position.z) < .001f,
+              "a pistol first acquired with an open slide uses its authored neutral transform");
+        Put(action, rest);
+        nativePartRefsVerified = false;
+        Put(clip + 0x60, std::uintptr_t(0));
+    }
+    // Failed template resolution never reserves a physical-cache slot.
+    NativeWeapon::MissionRestarted();
+    Put(items[0] + 0x60, 9999u);
+    Check(!NativeWeapon::Gun(items[0], 100) && !physical.guns[0].item,
+          "missing native template is retried instead of caching an unknown weapon");
+    Put(items[0] + 0x60, 300u);
+    auto* recovered = NativeWeapon::Gun(items[0], 100);
+    Check(recovered && recovered->typeReference == 300, "same item resolves once its template is available");
+    recovered->state.Ejected();
+    Put(items[0] + 0x60, 301u);
+    auto* changed = NativeWeapon::Gun(items[0], 100);
+    Check(changed == recovered && changed->typeReference == 301 && !changed->state.Detached(),
+          "native template replacement invalidates the old chamber and magazine state");
+    Put(items[0] + 0x60, 300u);
+    changed = NativeWeapon::Gun(items[0], 100);
+    for (unsigned i = 1; i < physical.guns.size(); ++i) {
+        physical.guns[i].item = base + 0x280000 + i * 16;
+        physical.guns[i].reference = 1000 + i;
+    }
+    auto* second = NativeWeapon::Gun(items[1], 101);
+    Check(second && second != changed && second->reference == 101 && changed->reference == 100,
+          "full cache reclaims destroyed items without losing live weapons");
     std::uint32_t remainingFlags = 0;
     Check(Read(Fixture::player + 0x1178, remainingFlags) && remainingFlags == 0x80u,
           "reload keeps unrelated player input bits");

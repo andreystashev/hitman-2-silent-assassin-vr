@@ -25,6 +25,9 @@ int main() {
     const auto subtitle = ReadingPanel(run, 6.f, -.032f, true, 0);
     const auto opposite = ReadingPanel(run, 6.f, .032f, true, 0);
     const auto notice = ReadingPanel(run, 6.f, 0.f, false, 0);
+    Check(OwnsPageSprite(0x2000, 3, 0x2010) && !OwnsPageSprite(0x2000, 3, 0x1010) &&
+              !OwnsPageSprite(0x2000, 3, 0x2004) && !OwnsPageSprite(0x2000, 3, 0x2018),
+          "capture every native text page from its own descriptor allocation");
     Check(Close(subtitle.MidX(), -opposite.MidX()) && subtitle.Height() > run.Height() &&
               subtitle.Height() <= .0485f * 6.f && subtitle.top < 0.f,
           "subtitle layers share a compact binocular reading plane below the forward ray");

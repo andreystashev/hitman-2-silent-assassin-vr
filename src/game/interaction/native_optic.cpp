@@ -18,6 +18,16 @@
 #include "game/vr_bridge.hpp"
 #include <atomic>
 #include <cstring>
+#include "game/player/native_body.hpp"
+#include "game/player/native_rig_math.hpp"
+extern "C" {
+void* H2OpticDisableOriginal = nullptr;
+void* H2OpticDisableSkip = nullptr;
+void* H2OpticEnableOriginal = nullptr;
+void* H2OpticEnableSkip = nullptr;
+void* H2OpticMoveOriginal = nullptr;
+void* H2OpticMoveWalk = nullptr;
+}
 namespace {
 using namespace NativeCameraMath;
 std::uintptr_t image = 0;
@@ -55,6 +65,16 @@ DWORD binocularPending = 0, goggleDwell = 0;
 HeldTool raisedGoggles;
 NativeScopeMath::GoggleRemoval removeGoggles[2];
 constexpr std::uintptr_t nightvisionFlag = 0x1165;
+struct MovementLease {
+    std::uintptr_t scope = 0, player = 0;
+} movementLease;
+struct OpticalAnchor {
+    std::uintptr_t player = 0;
+    NativeOptic::Mode mode = NativeOptic::Mode::None;
+    LONG recenter = 0;
+    Vec3 local{};
+    bool valid = false;
+} opticalAnchor;
 std::uintptr_t orientationOwner = 0;
 NativeOptic::Mode orientationMode = NativeOptic::Mode::None;
 LONG recenter = 0;
@@ -111,6 +131,123 @@ bool Owner(std::uintptr_t self, std::uintptr_t& player, unsigned& state, std::ui
            table == image + H2ExeProfile::Rva(0x258B60) && Read(self + 0x6E, geometry) && geometry &&
            Read(self + 0x15A, state) && Read(self + 0x1A9, flag) && (active = (flag != 0), true);
 }
+// Both rifle and binocular enter the same native ScopeCamera control
+// lock. Keep keyholes and independent script locks under stock ownership.
+bool MobileScope(std::uintptr_t scope, std::uintptr_t player) {
+    std::uintptr_t owner = 0, geometry = 0;
+    unsigned state = 0;
+    bool active = false;
+    return Owner(scope, owner, state, geometry, active) && owner == player && (state == 1 || state == 2);
+}
+extern "C" bool __cdecl H2KeepOpticControls(std::uintptr_t player, std::uintptr_t scope) {
+    if (!VRBridge::Ready() || !MobileScope(scope, player))
+        return false;
+    if (movementLease.scope == scope && movementLease.player == player)
+        return true;
+    unsigned locks = 0;
+    std::uint8_t enabled = 0;
+    if (movementLease.scope && !MobileScope(movementLease.scope, movementLease.player))
+        movementLease = {};
+    if (movementLease.scope || !Read(player + 0xb26, locks) || locks || !Read(player + 0xb10, enabled) ||
+        !enabled)
+        return false;
+    movementLease = {scope, player};
+    return true;
+}
+extern "C" bool __cdecl H2ReleaseOpticControls(std::uintptr_t player, std::uintptr_t scope) {
+    if (movementLease.scope != scope || movementLease.player != player)
+        return false;
+    movementLease = {};
+    return true;
+}
+#define H2_OPTIC_CONTROL_HOOK(name, decision, continuation, skip)                                            \
+    __attribute__((naked)) void name() {                                                                     \
+        __asm__ __volatile__("pushfl\n\tpushal\n\tpushl %edi\n\tpushl %ecx\n\tcall _" #decision              \
+                             "\n\taddl $8,%esp\n\t"                                                          \
+                             "testb %al,%al\n\tjz 1f\n\tpopal\n\tpopfl\n\tjmp *_" #skip "\n\t"               \
+                             "1: popal\n\tpopfl\n\tjmp *_" #continuation "\n\t");                            \
+    }
+H2_OPTIC_CONTROL_HOOK(ScopeDisableHook, H2KeepOpticControls, H2OpticDisableOriginal, H2OpticDisableSkip)
+H2_OPTIC_CONTROL_HOOK(ScopeEnableHook, H2ReleaseOpticControls, H2OpticEnableOriginal, H2OpticEnableSkip)
+#undef H2_OPTIC_CONTROL_HOOK
+extern "C" bool __cdecl H2UseOpticLocomotion(std::uintptr_t player, unsigned posture) {
+    return posture == 2 && movementLease.player == player && VRBridge::Ready() &&
+           MobileScope(movementLease.scope, player);
+}
+__attribute__((naked)) void ScopeMoveHook() {
+    __asm__ __volatile__(
+        "pushfl\n\tpushal\n\tpushl %eax\n\tpushl %esi\n\tcall _H2UseOpticLocomotion\n\taddl $8,%esp\n\t"
+        "testb %al,%al\n\tjz 1f\n\tpopal\n\tpopfl\n\tjmp *_H2OpticMoveWalk\n\t"
+        "1: popal\n\tpopfl\n\tjmp *_H2OpticMoveOriginal\n\t");
+}
+bool InstallMobileOptics() {
+    constexpr unsigned char enter[] = {0x8b, 0xf0, 0x8b, 0x16, 0x8b, 0xce, 0xff, 0x92, 0x44,
+                                       0x03, 0,    0,    0x83, 0xec, 0x10, 0x33, 0xc0};
+    constexpr unsigned char leave[] = {0x8b, 0xf0, 0x8b, 0x16, 0x8b, 0xce, 0xff, 0x92, 0x48,
+                                       0x03, 0,    0,    0xbb, 0x01, 0,    0,    0,    0x53};
+    const auto start = image + H2ExeProfile::Rva(0xF06E0);
+    std::array<unsigned char, 0x800> window{};
+    if (!Read(start, window))
+        return false;
+    const auto site = [&](const auto& signature) {
+        const auto first =
+            std::search(window.begin(), window.end(), std::begin(signature), std::end(signature));
+        if (first == window.end() ||
+            std::search(first + 1, window.end(), std::begin(signature), std::end(signature)) != window.end())
+            return std::uintptr_t{};
+        return start + static_cast<std::uintptr_t>(first - window.begin()) + 6;
+    };
+    const auto disable = site(enter), enable = site(leave);
+    if (!disable || !enable || disable >= enable)
+        return false;
+    // Player input samples the movement axes in every camera mode, but skips
+    // the native locomotion dispatcher for mode 2 when controls are enabled.
+    // Reuse the adjacent stock walk/turn path for our owned scope only.
+    constexpr unsigned char moveCode[] = {0x8b, 0x86, 0xf0, 0x11, 0,    0,    0x83,
+                                          0xf8, 1,    0x75, 0x09, 0x8b, 0xce, 0xe8};
+    const auto moveBegin = image + H2ExeProfile::Rva(0x11e670);
+    const auto moveEnd = image + H2ExeProfile::Rva(0x120740);
+    std::array<unsigned char, 0x2400> locomotion{};
+    if (moveBegin <= image || moveEnd <= moveBegin || moveEnd - moveBegin > locomotion.size())
+        return false;
+    const auto size = moveEnd - moveBegin;
+    SIZE_T received = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<void*>(moveBegin), locomotion.data(), size,
+                           &received) ||
+        received != size)
+        return false;
+    const auto end = locomotion.begin() + size;
+    const auto match = std::search(locomotion.begin(), end, std::begin(moveCode), std::end(moveCode));
+    if (match == end || end - match < 28 ||
+        std::search(match + 1, end, std::begin(moveCode), std::end(moveCode)) != end ||
+        std::memcmp(&match[20], "\x83\xf8\x03\x75\x07\x8b\xce\xe8", 8))
+        return false;
+    const auto move = moveBegin + static_cast<std::uintptr_t>(match - locomotion.begin()) + 20;
+    auto* first = reinterpret_cast<void*>(disable);
+    auto* second = reinterpret_cast<void*>(enable);
+    auto* third = reinterpret_cast<void*>(move);
+    H2OpticDisableSkip = reinterpret_cast<void*>(disable + 6);
+    H2OpticEnableSkip = reinterpret_cast<void*>(enable + 6);
+    H2OpticMoveWalk = reinterpret_cast<void*>(move + 5);
+    if (MH_CreateHook(first, reinterpret_cast<void*>(&ScopeDisableHook), &H2OpticDisableOriginal) != MH_OK)
+        return false;
+    if (MH_CreateHook(second, reinterpret_cast<void*>(&ScopeEnableHook), &H2OpticEnableOriginal) != MH_OK) {
+        MH_RemoveHook(first);
+        return false;
+    }
+    if (MH_CreateHook(third, reinterpret_cast<void*>(&ScopeMoveHook), &H2OpticMoveOriginal) != MH_OK) {
+        MH_RemoveHook(first);
+        MH_RemoveHook(second);
+        return false;
+    }
+    if (MH_QueueEnableHook(first) == MH_OK && MH_QueueEnableHook(second) == MH_OK &&
+        MH_QueueEnableHook(third) == MH_OK && MH_ApplyQueued() == MH_OK)
+        return true;
+    MH_RemoveHook(first);
+    MH_RemoveHook(second);
+    MH_RemoveHook(third);
+    return false;
+}
 void __fastcall UpdateHook(void* self, void*) {
     ++updates;
     std::uintptr_t player = 0, geometry = 0;
@@ -122,6 +259,14 @@ void __fastcall UpdateHook(void* self, void*) {
         if (NativeScopeMath::NativeView(state, active))
             NativeUI::RefreshControls();
     }
+    if (movementLease.scope == reinterpret_cast<std::uintptr_t>(self) && movementLease.player == player &&
+        !VRBridge::Ready()) {
+        std::uintptr_t table = 0, disable = 0;
+        if (Read(player, table) && Read(table + 0x344, disable) && disable) {
+            reinterpret_cast<Update>(disable)(reinterpret_cast<void*>(player));
+            movementLease = {};
+        }
+    }
     original(self);
     // ScopeCamera continues to update while the normal gameplay CUI and its
     // input tick are paused. Follow the lease through this native update.
@@ -130,7 +275,8 @@ void __fastcall UpdateHook(void* self, void*) {
         NativeOptic::Tick(player, true, 0);
         if (mode == NativeOptic::Mode::Rifle && NativeOptic::Current(player) == mode)
             NativeWeapon::Tick(player);
-    }
+    } else
+        opticalAnchor = {};
 }
 std::uintptr_t Resolve(std::uint32_t ref) {
     std::uintptr_t engine = 0, db = 0;
@@ -341,11 +487,14 @@ void TickBinocular(std::uintptr_t player, std::uintptr_t scene, NativeOptic::Mod
     }
     const auto proximity =
         NativeScopeMath::BinocularNear(fresh ? Face(tracking, item.side, now) : NativeScopeMath::FaceSpace{});
-    switch (
-        binocularGesture.Tick(player, item.object, active, allowed, proximity.valid, false, proximity, now)) {
+    const auto grip = tracking.hands[item.side].grip;
+    const bool holding = proximity.valid && std::isfinite(grip) && grip > .25f && grip <= 1.01f;
+    switch (binocularGesture.Tick(player, item.object, active, allowed && holding, proximity.valid, false,
+                                  proximity, now)) {
     case NativeScopeMath::Command::Enter:
         binocular = {player, scene, item};
         binocularPending = now;
+        NativeWorldItems::BeginOpticalGrips(player, tracking);
         useBinocular(reinterpret_cast<void*>(player));
         ++entries;
         break;
@@ -472,7 +621,10 @@ bool Install(Log log) {
     installed = true;
     leftRifleSetup = InstallLeftRifleSetup();
     InstallToolActions();
+    const bool mobileOptics = InstallMobileOptics();
     if (log) {
+        log(mobileOptics ? "H2 mobile rifle and binocular controls verified."
+                         : "H2 optical movement callsites unavailable.");
         log("H2 native ScopeCamera controller verified: rifle/binocular mono view and proximity lifecycle "
             "enabled.");
         if (leftRifleSetup)
@@ -504,8 +656,22 @@ bool Apply(std::uintptr_t geometry, CameraPose& pose, std::uintptr_t& player) {
     // Keyhole mode has an authored door-camera pose and its own mask. Capture
     // it intact as a mono view; rifle/binocular tracking must not steer it.
     if (mode == Mode::Keyhole) {
+        opticalAnchor = {};
         ++views;
         return true;
+    }
+    const auto ack = VRBridge::RecenterAck();
+    if (opticalAnchor.player != player || opticalAnchor.mode != mode || opticalAnchor.recenter != ack)
+        opticalAnchor = {player, mode, ack};
+    CameraPose root;
+    if (NativeBody::WorldRoot(player, [](auto at, auto& value) { return Read(at, value); }, root)) {
+        if (!opticalAnchor.valid) {
+            opticalAnchor.local = NativeRigMath::ToModel(root, pose).position;
+            opticalAnchor.valid =
+                Finite(opticalAnchor.local) && Dot(opticalAnchor.local, opticalAnchor.local) < 350.f * 350.f;
+        }
+        if (opticalAnchor.valid)
+            pose.position = Add(root.position, NativeBody::Transform(root.basis, opticalAnchor.local));
     }
     Hands::TrackingFrame tracking;
     const auto side = scopePlayer == player ? scopeSide : pendingPlayer == player ? pendingSide : 2u;
@@ -516,7 +682,6 @@ bool Apply(std::uintptr_t geometry, CameraPose& pose, std::uintptr_t& player) {
     const auto now = GetTickCount();
     const bool fresh = sampled && Hands::Fresh(tracking.head, now) &&
                        (mode == Mode::Binocular || (rifle && Hands::Fresh(tracking.hands[side].pose, now)));
-    const auto ack = VRBridge::RecenterAck();
     if (orientationOwner != player || orientationMode != mode || recenter != ack) {
         orientation = {};
         orientationOwner = player;
@@ -570,6 +735,16 @@ unsigned Tick(std::uintptr_t player, bool allowed, unsigned reservedGrip) {
     if (ready && focused && H2HandLayout::ReadHand(image, player, 0, read, hands[0]) &&
         H2HandLayout::ReadHand(image, player, 1, read, hands[1])) {
         const auto scene = Scene();
+        const unsigned opticSide =
+            mode == Mode::Binocular && binocular.player == player && binocular.tool.object
+                ? binocular.tool.side
+            : mode == Mode::Rifle ? RifleHand(player)
+                                  : 2u;
+        const unsigned released = fresh && (mode == Mode::Rifle || mode == Mode::Binocular)
+                                      ? NativeWorldItems::ObserveOpticalGrips(player, tracking, opticSide)
+                                      : 0;
+        if (opticSide < 2 && (released & (1u << opticSide)))
+            allowed = false;
         TickBinocular(player, scene, mode, allowed, hands, tracking, fresh, now);
         toolGrip = TickGoggles(player, scene, mode, allowed, hands, tracking, fresh, reservedGrip, now);
     } else {
@@ -662,10 +837,12 @@ unsigned Tick(std::uintptr_t player, bool allowed, unsigned reservedGrip) {
     // weapon or a native dual-weapon reload.
     const bool reload =
         NativeScopeMath::ScopeReload(nativeAction, ownership.kind, ownership.dualReload, side);
-    const auto command =
-        gesture.Tick(player, item, mode == Mode::Rifle,
-                     allowed && !awaiting && !binocularPending && (mode == Mode::None || mode == Mode::Rifle),
-                     proximity[side].valid, reload, proximity[side], now);
+    const auto grip = tracking.hands[side].grip;
+    const bool holding = proximity[side].valid && std::isfinite(grip) && grip > .25f && grip <= 1.01f;
+    const auto command = gesture.Tick(player, item, mode == Mode::Rifle,
+                                      allowed && holding && !awaiting && !binocularPending &&
+                                          (mode == Mode::None || mode == Mode::Rifle),
+                                      proximity[side].valid, reload, proximity[side], now);
     if (opticLog && proximity[side].valid) {
         static DWORD lastLog = 0;
         const auto& p = proximity[side];
@@ -698,6 +875,7 @@ unsigned Tick(std::uintptr_t player, bool allowed, unsigned reservedGrip) {
             pendingWeapon = item;
             pendingSide = side;
             pendingTick = now;
+            NativeWorldItems::BeginOpticalGrips(player, tracking);
             originalEnter(reinterpret_cast<void*>(item));
             ++entries;
         } else {

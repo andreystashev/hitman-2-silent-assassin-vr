@@ -6,12 +6,15 @@
 namespace H2MeleeMotion {
 using namespace NativeCameraMath;
 
-enum class Tool { None, Knife, Sword, Axe, Club, Fist, Palm, Firearm };
+enum class Tool { None, Knife, Sword, Axe, Club, Fist, Palm, Firearm, Prop };
 inline bool Bare(Tool tool) {
     return tool == Tool::Fist || tool == Tool::Palm;
 }
+inline bool HandContact(Tool tool) {
+    return Bare(tool) || tool == Tool::Prop;
+}
 inline bool Blunt(Tool tool) {
-    return tool == Tool::Club || tool == Tool::Firearm;
+    return tool == Tool::Club || tool == Tool::Firearm || tool == Tool::Prop;
 }
 inline bool Cutting(Tool tool) {
     return tool == Tool::Knife || tool == Tool::Sword || tool == Tool::Axe;
@@ -35,6 +38,26 @@ inline bool LocalImpact(const CameraPose& victim, Vec3 contact, Vec3 travel, Vec
     return Finite(point) && Finite(direction);
 }
 constexpr unsigned NativeStaggerMs = 1200;
+// Glacier's scaled game clock advances at 1024 ticks per second. Keep
+// fractional milliseconds across frames, including stereo duplicate updates.
+inline void AdvanceStaggerClock(std::uint32_t previous, std::uint32_t current, bool gameplay,
+                                unsigned& ticks) {
+    const auto delta = current - previous;
+    if (gameplay && delta <= 1024u)
+        ticks += delta;
+}
+inline unsigned StaggerMilliseconds(unsigned ticks) {
+    return static_cast<unsigned>((static_cast<std::uint64_t>(ticks) * 1000u) / 1024u);
+}
+template <class Read>
+bool LiveStaggerRecord(std::uintptr_t slot, std::uintptr_t actor, std::uintptr_t clip, unsigned playbackId,
+                       Read read) {
+    std::uintptr_t owner = 0, actualClip = 0;
+    unsigned state = 0, id = 0;
+    return slot && actor && clip && read(slot + 0x74, owner) && owner == actor && read(slot + 0x44, state) &&
+           state < 0x80000000u && read(slot + 0x48, id) && id == playbackId &&
+           read(slot + 0x70, actualClip) && actualClip == clip;
+}
 inline bool NeedsStaggerClip(bool armed, bool playing, bool attempted, unsigned elapsed) {
     // Give the normal damage action a few ticks to start before using the
     // same character's full-body clip directly. Never repeat the damage.
@@ -269,17 +292,18 @@ struct Gesture {
         const float required = tool == Tool::Fist      ? .045f
                                : tool == Tool::Palm    ? .042f
                                : tool == Tool::Firearm ? .034f
+                               : tool == Tool::Prop    ? .04f
                                                        : .054f;
         const float minimum = tool == Tool::Palm      ? .85f
                               : tool == Tool::Fist    ? 1.95f
                               : tool == Tool::Firearm ? 1.05f
+                              : tool == Tool::Prop    ? 1.40f
                                                       : 1.30f;
         if (speed < minimum || reach < required)
             return false;
         // Include the start of a short punch or muzzle strike once. Contact
         // can precede the frame on which the movement crosses its threshold.
-        const bool firstSweep = !qualified &&
-                                (tool == Tool::Fist || tool == Tool::Firearm || HandWeapon(tool)) &&
+        const bool firstSweep = !qualified && (tool == Tool::Fist || Blunt(tool) || HandWeapon(tool)) &&
                                 sample.tick - started <= 75 &&
                                 Length(Subtract(sample.world.tip, start.world.tip)) <= .64f * units &&
                                 Length(Subtract(sample.world.base, start.world.base)) <= .64f * units;

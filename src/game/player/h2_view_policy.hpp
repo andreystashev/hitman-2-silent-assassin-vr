@@ -106,6 +106,14 @@ template <class Read> bool OperationsEmpty(std::uintptr_t image, std::uintptr_t 
     return read(queue, vt) && vt == image + H2ExeProfile::Rva(0x23B4B0) && read(queue + 0x1C, head) &&
            read(queue + 0x20, tail) && !head && !tail;
 }
+// A native action byte may remain set during ordinary movement after its
+// operation finishes. Require actual locomotion and a verified empty queue.
+template <class Read> bool StaleLocomotionAction(std::uintptr_t image, std::uintptr_t player, Read read) {
+    unsigned flags = 0;
+    std::uint8_t input = 0;
+    return read(player + 0x440, flags) && read(player + 0x11d3, input) && ((flags & 0x1fu) || input == 1) &&
+           OperationsEmpty(image, player, read);
+}
 // The action object created by OperateOnTarget at 116273 has this vtable
 // and stores the final constructor argument (true for that caller) at +1C.
 // The same class is also constructed by other paths with argument false.

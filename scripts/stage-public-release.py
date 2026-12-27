@@ -96,7 +96,8 @@ def stage(installer: Path, payload: Path, output: Path, templates: Path,
                                               (installer, payload, output, templates))
     previews = {("0.1.0.1", "Alpha 1", "Alpha1", "alpha-1"),
                 ("0.1.0.2", "Alpha 2 RC1", "Alpha2-RC1", "alpha-2-rc1"),
-                ("0.1.0.3", "Alpha 3", "Alpha3", "alpha-3")}
+                ("0.1.0.3", "Alpha 3", "Alpha3", "alpha-3"),
+                ("0.1.0.4", "Alpha 4", "Alpha4", "alpha-4")}
     if (version, label, slug, tag) not in previews:
         raise ValueError("Unsupported explicit public preview version/label/tag")
     if output.exists() or output.is_symlink():
@@ -125,7 +126,7 @@ def stage(installer: Path, payload: Path, output: Path, templates: Path,
             raise ValueError("Payload hash/privacy check failed: " + name)
     if any(name.casefold() not in seen for name in (REQUIRED_RUNTIME_FILES + (ON12_RUNTIME_FILES if tag != "alpha-1" else ()))):
         raise ValueError("Payload lacks a required runtime or notice")
-    if tag == "alpha-3" and "play-hitman2-original-wgc-vr.cmd" not in seen:
+    if tag in ("alpha-3", "alpha-4") and "play-hitman2-original-wgc-vr.cmd" not in seen:
         raise ValueError("Missing WGC launch helper")
     actual_payload = {p.relative_to(payload).as_posix() for p in payload.rglob("*") if p.is_file()}
     if actual_payload != {entry["file"] for entry in entries} | {"payload-manifest.json"}:

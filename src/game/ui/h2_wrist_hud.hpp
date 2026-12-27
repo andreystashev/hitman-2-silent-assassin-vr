@@ -66,6 +66,14 @@ struct Rect {
     }
 };
 
+// Native text widgets submit one eight-byte sprite descriptor per page.
+inline bool OwnsPageSprite(std::uintptr_t list, unsigned count, std::uintptr_t geometry) {
+    if (!list || !count || count > 32 || geometry < list)
+        return false;
+    const auto offset = geometry - list;
+    return offset % 8 == 0 && offset / 8 < count;
+}
+
 // Native text already includes language-specific wrapping and font metrics.
 // Fit the entire run once, including its shadow and outline layers.
 inline Rect ReadingPanel(const Rect& run, float depth, float eyeMetres, bool subtitle, unsigned row) {

@@ -60,21 +60,26 @@ inline Placement Place(Group group, float width, float height, float cursorX = 0
 }
 // Main, pause and options screens share the centered stock menu canvas.
 // Magnify the composed region so text, highlights and mouse stay aligned.
+struct CropRect {
+    std::uint32_t x = 0, y = 0, width = 0, height = 0;
+};
+inline CropRect Crop(std::uint32_t width, std::uint32_t height) {
+    constexpr std::uint32_t panelHeight = 720;
+    if (height <= panelHeight)
+        return {0, 0, width, height};
+    const auto panelWidth = static_cast<std::uint32_t>(std::uint64_t(width) * panelHeight / height);
+    if (panelWidth < 640)
+        return {0, 0, width, height};
+    return {(width - panelWidth) / 2, (height - panelHeight) / 2, panelWidth, panelHeight};
+}
 template <class Image>
 inline void Frame(Image& image, const std::uint8_t*& pixels, std::uint32_t sourceStride) {
-    constexpr std::uint32_t panelHeight = 720;
-    if (!pixels || image.height <= panelHeight ||
-        !FrameCopy::ValidLayout(image.width, image.height, sourceStride))
+    if (!pixels || !FrameCopy::ValidLayout(image.width, image.height, sourceStride))
         return;
-    const auto panelWidth =
-        static_cast<std::uint32_t>(std::uint64_t(image.width) * panelHeight / image.height);
-    if (panelWidth < 640)
-        return;
-    const auto x = (image.width - panelWidth) / 2;
-    const auto y = (image.height - panelHeight) / 2;
-    pixels += std::size_t(y) * sourceStride + std::size_t(x) * 4;
-    image.width = panelWidth;
-    image.height = panelHeight;
-    image.stride = panelWidth * 4;
+    const auto crop = Crop(image.width, image.height);
+    pixels += std::size_t(crop.y) * sourceStride + std::size_t(crop.x) * 4;
+    image.width = crop.width;
+    image.height = crop.height;
+    image.stride = crop.width * 4;
 }
 } // namespace H2MainMenuLayout

@@ -6,7 +6,6 @@
 #include "shared/native_ui_ipc.hpp"
 #include "h2_ui_data.hpp"
 #include "game/interaction/h2_drag_state.hpp"
-#include "game/interaction/h2_truck_bed.hpp"
 #include "game/player/h2_hand_layout.hpp"
 #include "game/interaction/h2_item_motion.hpp"
 #include "game/interaction/native_weapon.hpp"
@@ -42,6 +41,8 @@ Axis originalAxis = nullptr;
 Button originalButton = nullptr;
 using HandleButton = bool(__thiscall*)(void*, unsigned, bool);
 HandleButton originalHandleButton = nullptr;
+using HandleAxis = float(__thiscall*)(void*, unsigned, bool);
+HandleAxis originalHandleAxis = nullptr;
 ControllerInput::RepeatingDirection inventoryRepeat;
 H2UIData::NeutralPressEdge floorEdge, inventoryEquipEdge;
 H2UIData::InventoryRawGate inventoryRaw;
@@ -384,7 +385,34 @@ bool __fastcall ButtonHook(void* self, void*, const char* name, bool raw) {
     }
     return originalButton(self, name, raw);
 }
+unsigned OpticMovementBit(unsigned handle) {
+    if (!control.optic || !handle || !currentPlayer)
+        return 0;
+    constexpr unsigned offsets[] = {0xcbc, 0xcc0, 0xcc4, 0xcc8, 0xcd8};
+    constexpr unsigned bits[] = {NativeUIIPC::OpticForward, NativeUIIPC::OpticBack, NativeUIIPC::OpticLeft,
+                                 NativeUIIPC::OpticRight, NativeUIIPC::OpticRun};
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned native = 0;
+        if (!(control.held & bits[i]) || !Read(currentPlayer + offsets[i], native) || native != handle)
+            continue;
+        const auto mode = NativeOptic::Current(currentPlayer);
+        return mode == NativeOptic::Mode::Rifle || mode == NativeOptic::Mode::Binocular ? bits[i] : 0;
+    }
+    return 0;
+}
+float __fastcall HandleAxisHook(void* self, void*, unsigned handle, bool raw) {
+    const auto bit = OpticMovementBit(handle);
+    if (bit && (control.held & bit)) {
+        ++axisOverrides;
+        return 1.f;
+    }
+    return originalHandleAxis(self, handle, raw);
+}
 bool __fastcall HandleButtonHook(void* self, void*, unsigned handle, bool raw) {
+    if (const auto bit = OpticMovementBit(handle); bit && (control.held & bit)) {
+        ++buttonOverrides;
+        return true;
+    }
     if (control.inventory && currentCui) {
         // Native CUI checks IS_CloseSelection / IS_CloseSelection2 at
         // 137D86..137DB8, then executes its full inventory close lifecycle.
@@ -414,20 +442,7 @@ bool __fastcall HandleButtonHook(void* self, void*, unsigned handle, bool raw) {
             }
         }
     }
-    const bool pressed = originalHandleButton(self, handle, raw);
-    const auto ride = NativeWorldItems::Passenger(currentPlayer);
-    if (ride != NativeWorldItems::TruckRide::Outside && handle && Active()) {
-        std::uintptr_t owner = 0, alias = 0;
-        char name[16]{};
-        if (Read(handle + 4, owner) && owner && owner + 4 == handle && Read(handle + 8, alias) &&
-            Read(alias, name) && std::memchr(name, 0, sizeof name)) {
-            const auto action =
-                H2TruckBed::PassengerButton(name, ride == NativeWorldItems::TruckRide::Locked);
-            if (action != H2TruckBed::Override::Stock)
-                return action == H2TruckBed::Override::Hold;
-        }
-    }
-    return pressed;
+    return originalHandleButton(self, handle, raw);
 }
 bool Own(std::uintptr_t display) {
     std::uint32_t vt = 0, player = 0, owned = 0;
@@ -436,7 +451,7 @@ bool Own(std::uintptr_t display) {
            vt == image + H2ExeProfile::Rva(0x258B60) && Read(currentCui + 0xC20, owned) && owned == display;
 }
 bool GripRow(const H2UIData::Entry& entry) {
-    return NativeWorldItems::IsGripAction(entry.caption, sizeof entry.caption);
+    return NativeWorldItems::IsGripAction(currentPlayer, entry.caption, sizeof entry.caption);
 }
 bool RemoveGripRows(std::uintptr_t display) {
     return Own(display) && H2UIData::RemoveActions(image, display, reader, writer, GripRow);
@@ -455,7 +470,8 @@ void __fastcall ActionRefreshHook(void* self, void*) {
 void __fastcall AddHook(void* self, void*, const H2UIData::Entry* entry) {
     const auto display = reinterpret_cast<std::uintptr_t>(self);
     if (Own(display)) {
-        if (entry && Active() && NativeWorldItems::IsGripAction(entry->caption, sizeof entry->caption))
+        if (entry && Active() &&
+            NativeWorldItems::IsGripAction(currentPlayer, entry->caption, sizeof entry->caption))
             return;
         H2UIData::Strip(image, display, reader, writer);
     }
@@ -614,6 +630,23 @@ bool Initialize(Log log) {
         }
         return false;
     }
+    constexpr unsigned char handleAxis[] = {0x56, 0x8b, 0xf1, 0x8b, 0x4c, 0x24, 0x0c, 0x8b, 0x06, 0x57, 0x8b,
+                                            0x7c, 0x24, 0x0c, 0x51, 0x57, 0x8b, 0xce, 0xff, 0x50, 0x2c};
+    const auto handleAxisAt = image + (H2ExeProfile::IsSteam() ? 0x9120u : 0x9290u);
+    unsigned char axisBytes[sizeof handleAxis]{};
+    if (Read(handleAxisAt, axisBytes) && !std::memcmp(axisBytes, handleAxis, sizeof handleAxis)) {
+        auto* target = reinterpret_cast<void*>(handleAxisAt);
+        if (MH_CreateHook(target, reinterpret_cast<void*>(&HandleAxisHook),
+                          reinterpret_cast<void**>(&originalHandleAxis)) == MH_OK) {
+            if (MH_EnableHook(target) != MH_OK) {
+                MH_RemoveHook(target);
+                originalHandleAxis = nullptr;
+            }
+        }
+    }
+    if (log)
+        log(originalHandleAxis ? "H2 cached optical movement axes verified."
+                               : "H2 cached optical movement axes unavailable.");
     installed = true;
     const bool liveInventory = InstallInventoryPause();
     if (log)
@@ -983,8 +1016,7 @@ void Update(std::uintptr_t cui) {
         floorEdge.Reset();
     if (context != VRIPC::kInputInventory)
         inventoryEquipEdge.Reset();
-    if (context != VRIPC::kInputMap && context != VRIPC::kInputOptic && context != VRIPC::kInputBinocular &&
-        context != VRIPC::kInputInventory) {
+    if (context != VRIPC::kInputMap && !VRIPC::OpticalContext(context) && context != VRIPC::kInputInventory) {
         control = {};
         previousControl = 0;
         inventoryRepeat.Reset();
@@ -999,13 +1031,17 @@ void Update(std::uintptr_t cui) {
         player, allowGrip, occupiedGrip | NativeWeapon::ReloadGripMask(player));
     auto reservedGrip =
         NativeWeapon::PhysicalGrip(player, allowGrip, occupiedGrip, floorFocus) | pendingWheelGrip;
-    if (context != VRIPC::kInputOptic && context != VRIPC::kInputBinocular)
+    if (!VRIPC::OpticalContext(context))
         reservedGrip |= NativeOptic::Tick(player, allowGrip, reservedGrip | occupiedGrip | floorFocus);
     const bool wheel = context == VRIPC::kInputInventory && H2UIData::InventoryOpen(image, cui, reader) &&
                        NativeInventory::Active();
-    reservedGrip |= NativeWorldItems::Tick(player, active, reservedGrip, active && (flags & 1u), wheel);
-    NativeGrip::Tick(player, allowGrip, reservedGrip);
-    NativeMelee::Tick(player, allowGrip && !CarouselRequested(), reservedGrip | floorFocus);
+    const auto worldGrip =
+        NativeWorldItems::Tick(player, active, reservedGrip, active && (flags & 1u), wheel);
+    NativeGrip::Tick(player, allowGrip, reservedGrip | worldGrip);
+    // A carried ammo box may strike with the hand, but reload and body
+    // reservations still protect their own gestures.
+    NativeMelee::Tick(player, allowGrip && !CarouselRequested(),
+                      reservedGrip | (worldGrip & ~NativeWorldItems::SupplyGripMask()) | floorFocus);
     if (context != VRIPC::kInputOptic)
         NativeWeapon::Tick(player);
     NativeInventory::CaptureWeaponHud(player, WristHudVisible() && (active || NativeInventory::Active()));
@@ -1037,13 +1073,6 @@ void Update(std::uintptr_t cui) {
         state.enabled |= NativeUIIPC::InventoryOpen;
     if ((state.enabled & NativeUIIPC::InventoryOpen) && NativeInventory::Active())
         state.enabled |= NativeUIIPC::InventoryCarousel;
-    if (state.enabled && active) {
-        const auto ride = NativeWorldItems::Passenger(player);
-        if (ride != NativeWorldItems::TruckRide::Outside)
-            state.enabled |= NativeUIIPC::TruckPassenger;
-        if (ride == NativeWorldItems::TruckRide::Locked)
-            state.enabled |= NativeUIIPC::TruckLocked;
-    }
     if (state.enabled && active &&
         (NativeWorldItems::BodyGripMask() ||
          (dragLayoutVerified && H2DragState::Active(image, player, reader, ResolveRef))))

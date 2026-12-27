@@ -14,7 +14,10 @@ namespace NativeWorldItems {
 unsigned SupplyGripMask() {
     return 0;
 }
-bool ReadHeldAmmo(unsigned, HeldAmmo&) {
+unsigned HeldVisualPropMask() {
+    return 0;
+}
+bool ReadHeldVisualProp(unsigned, HeldVisualProp&) {
     return false;
 }
 } // namespace NativeWorldItems
@@ -31,7 +34,7 @@ namespace Fixture {
 unsigned checks = 0, hookCreates = 0;
 std::uintptr_t player = 0, item = 0, type = 0, markerEntity = 0, muzzleEntity = 0;
 bool ready = true, rigActive = false;
-bool melee = false;
+bool melee = false, foregripActive = false;
 std::uintptr_t movingPart = 0;
 NativeWeapon::PhysicalPart motion;
 NativeCamera::Frame frame;
@@ -91,8 +94,10 @@ namespace NativeGrip {
 float UnitsPerMetre() {
     return 100.f;
 }
-bool SupportSocket(std::uintptr_t, NativeCameraMath::CameraPose&, unsigned*) {
-    return false;
+bool SupportSocket(std::uintptr_t, NativeCameraMath::CameraPose&, unsigned* primary) {
+    if (primary)
+        *primary = 0;
+    return Fixture::foregripActive;
 }
 bool IsMeleeOwned(std::uintptr_t, unsigned) {
     return Fixture::melee;
@@ -443,11 +448,13 @@ int main() {
     float noScale = 0;
     Check(!NativeWeaponScale::RenderedGrip(item, noMount, noScale),
           "an old adjusted lease cannot change the stock projectile origin");
+    Check(!frameCache.includesRight && !frameCache.items[1].count,
+          "ordinary stock right-hand draws skip the unused item graph");
     movingPart = childEntity;
     motion.mode = NativeWeapon::PhysicalPartMode::Placement;
     motion.placement = {rootPose.basis, Add(rootPose.position, {10, -12, 3})};
-    ++frame.pair;
-    Check(!transform(1, rootPose), "physical reload leaves the stock chassis untouched");
+    Check(!transform(1, rootPose) && frameCache.includesRight && frameCache.items[1].count,
+          "a late physical reload expands the same eye's cache without remounting the stock chassis");
     Check(transform(2, childDraw) && pending.lease.scale == 1.f && !pending.lease.contacted &&
               !std::memcmp(&pending.pose, &motion.placement, sizeof pending.pose),
           "the owned physical magazine still moves with its authored scale in stock mode");
@@ -481,6 +488,22 @@ int main() {
     H2WeaponScalePost();
     Check(NativeWeaponScale::RenderedGrip(item, noMount, noScale) && Near(noScale, 1.f),
           "only the current stock left-hand correction is shared with held-weapon interaction");
+    setName("RifleAKSU");
+    foregripActive = true;
+    ++frame.pair;
+    Check(!NativeWeaponScale::RenderedGrip(item, noMount, noScale),
+          "capturing the right support hand immediately retires a stale left one-hand mount");
+    Check(!transform(1, rootPose) && !pending.valid,
+          "a two-handed stock rifle keeps the same native root as the solved support wrist");
+    frame.eye = 1;
+    Check(!transform(1, rootPose) && !pending.valid, "the opposite eye keeps the same supported stock mount");
+    frame.eye = 0;
+    foregripActive = false;
+    ++frame.pair;
+    Check(transform(1, rootPose) && pending.lease.leftStock,
+          "releasing the right support hand restores the one-handed left grip fit");
+    H2WeaponScalePost();
+    setName("GunHardballer");
     syncRigPair = false;
     ++frame.pair;
     gripRig.arm[0].wrist.position.z -= 14.f;

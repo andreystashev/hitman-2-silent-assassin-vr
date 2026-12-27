@@ -49,10 +49,35 @@ void HostCPUTransition() {
     m.frameId = 21;
     InterlockedIncrement(&wire->sequence);
     assert(ReadEye(*wire, eye, 0) && !eye.on12Transport && eye.metadata.frameId == 21);
+    // Monoscopic GPU panel IDs use a different clock from scene pair IDs.
+    eye.on12Transport = true;
+    eye.metadata.poseValid = VRIPC::kUiFrame;
+    eye.metadata.frameId = 1000000;
+    InterlockedIncrement(&wire->sequence);
+    m.poseValid = VRIPC::kSceneFrame;
+    m.frameId = 22;
+    m.tick = eye.metadata.tick + 1;
+    m.headOrientation[3] = 1;
+    for (float& f : m.fov)
+        f = 1;
+    InterlockedIncrement(&wire->sequence);
+    assert(ReadEye(*wire, eye, 0) && !eye.on12Transport && eye.metadata.frameId == 22);
     VirtualFree(wire, 0, MEM_RELEASE);
 }
 int wmain(int argc, wchar_t** argv) {
     HostCPUTransition();
+    {
+        Renderer scope;
+        scope.width = 3840;
+        scope.height = 2160;
+        scope.hmd.DefaultEyeFov[0] = {1.f, 1.f, 1.5f, 1.5f};
+        scope.hmd.DefaultEyeFov[1] = scope.hmd.DefaultEyeFov[0];
+        float aspect = 0;
+        assert(scope.PrepareOpaqueMono(aspect) && aspect == 1.5f &&
+               (scope.layer.Header.Flags & ovrLayerFlag_HeadLocked) &&
+               scope.layer.ColorTexture[0] == scope.layer.ColorTexture[1] &&
+               scope.layer.Viewport[0].Size.w == 3840 && scope.layer.Viewport[1].Size.h == 2160);
+    }
     if (argc != 2)
         return 2;
     const DWORD pid = wcstoul(argv[1], nullptr, 10);
@@ -76,7 +101,7 @@ int wmain(int argc, wchar_t** argv) {
     const DWORD begin = GetTickCount();
     InterlockedExchange(&control->ready, 1);
     while (!control->finish && WaitForSingleObject(parent, 0) == WAIT_TIMEOUT &&
-           GetTickCount() - begin < 20000) {
+           GetTickCount() - begin < 30000) {
         consumer.Poll(pid, device.p, context.p);
         const unsigned stage = static_cast<unsigned>(control->stage);
         if (stage == 7 && checked != 7 && consumer.shared) {
@@ -88,20 +113,40 @@ int wmain(int argc, wchar_t** argv) {
             Sleep(1);
             continue;
         }
-        if (stage == 9) {
+        const bool pair = stage == 9 || stage == 13;
+        const bool panel = stage >= 10 && stage <= 12;
+        if (pair) {
             consumer.direct = true;
             if (!ReadGPUPair(consumer, eyes, begin, pid, device.p, context.p)) {
                 Sleep(1);
                 continue;
             }
-            if (eyes[0].metadata.frameId != 20 || eyes[1].metadata.frameId != 21) {
+            const auto expected = stage == 9 ? 20u : 40u;
+            if (eyes[0].metadata.frameId != expected || eyes[1].metadata.frameId != expected + 1) {
                 for (auto& eye : eyes)
                     eye.gpuLease.reset();
                 continue;
             }
         }
-        const unsigned eye = stage & 1;
-        if (stage != 9) {
+        const unsigned eye = panel ? 0 : stage & 1;
+        if (panel) {
+            if (!ReadGPUPanel(consumer, eyes, begin, pid, device.p, context.p)) {
+                Sleep(1);
+                continue;
+            }
+            if (eyes[0].metadata.frameId != 100 + stage) {
+                eyes[0].gpuLease.reset();
+                continue;
+            }
+            assert(eyes[0].gpuLease &&
+                   eyes[0].metadata.poseValid == (stage == 12 ? VRIPC::kScopeFrame : VRIPC::kUiFrame));
+            if (stage == 11) {
+                assert(eyes[0].metadata.width == 960 && eyes[0].metadata.height == 720 &&
+                       eyes[0].cropX == 160 && eyes[0].cropY == 120);
+            } else
+                assert(!eyes[0].cropX && !eyes[0].cropY);
+        }
+        if (!pair && !panel) {
             if (!ReadEyeOn12(consumer, eyes[eye], eye, begin, pid, device.p, context.p)) {
                 Sleep(1);
                 continue;
@@ -109,14 +154,17 @@ int wmain(int argc, wchar_t** argv) {
             if (eyes[eye].metadata.frameId != stage + 1)
                 continue;
         }
-        const unsigned first = stage == 9 ? 0 : eye, last = stage == 9 ? 1 : eye;
+        const unsigned first = pair ? 0 : eye, last = pair ? 1 : eye;
         for (unsigned side = first; side <= last; ++side) {
             auto& frame = eyes[side];
             const auto& meta = frame.metadata;
-            const unsigned pattern = stage == 9 ? 9 + side : stage;
+            const unsigned pattern = pair ? stage + side : stage;
             assert(frame.on12Transport && frame.pixels.empty() && frame.readScratch.empty());
             D3D11_TEXTURE2D_DESC desc{};
             (frame.gpuLease ? frame.gpuLease->texture.p : frame.gpuTexture.p)->GetDesc(&desc);
+            const auto sourceWidth = desc.Width, sourceHeight = desc.Height;
+            desc.Width = meta.width;
+            desc.Height = meta.height;
             desc.Usage = D3D11_USAGE_STAGING;
             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
             desc.BindFlags = desc.MiscFlags = 0;
@@ -129,10 +177,14 @@ int wmain(int argc, wchar_t** argv) {
             if (frame.gpuLease)
                 targetDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
             assert(SUCCEEDED(device->CreateTexture2D(&targetDesc, nullptr, target.Put())));
+            const auto fit =
+                stage == 12 ? OpaqueMono::Fit(meta.width, meta.height, 1.f, float(meta.width) / meta.height)
+                            : OpaqueMono::Rect{0, 0, meta.width, meta.height};
             if (frame.gpuLease) {
                 H2On12::UploadTarget upload;
                 assert(upload.Create(device.p, target.p) && !upload.intermediate.p);
-                assert(frame.gpuLease->Draw(upload.rtv.p, meta.width, meta.height));
+                assert(frame.gpuLease->Draw(upload.rtv.p, meta.width, meta.height, frame.cropX, frame.cropY,
+                                            fit));
             } else
                 assert(H2On12::CopyTo(context.p, target.p, frame.gpuTexture.p));
             assert(SUCCEEDED(device->CreateTexture2D(&desc, nullptr, staging.Put())));
@@ -141,14 +193,19 @@ int wmain(int argc, wchar_t** argv) {
             assert(SUCCEEDED(context->Map(staging.p, 0, D3D11_MAP_READ, 0, &mapped)));
             for (unsigned y = 0; y < meta.height; ++y)
                 for (unsigned x = 0; x < meta.width; ++x) {
+                    const bool outside =
+                        x < fit.x || y < fit.y || x >= fit.x + fit.width || y >= fit.y + fit.height;
+                    const unsigned sx = outside ? 0 : frame.cropX + (x - fit.x) * meta.width / fit.width;
+                    const unsigned sy = outside ? 0 : frame.cropY + (y - fit.y) * meta.height / fit.height;
                     const unsigned area =
-                        y < meta.height / 4 ? 1 : (y >= meta.height / 2 && x >= meta.width / 2 ? 2 : 0);
+                        sy < sourceHeight / 4 ? 1 : (sy >= sourceHeight / 2 && sx >= sourceWidth / 2 ? 2 : 0);
+                    const auto expected = outside ? 0xff000000u : (Color(pattern, area) | 0xff000000u);
                     DWORD pixel = 0;
                     std::memcpy(&pixel,
                                 static_cast<unsigned char*>(mapped.pData) + y * mapped.RowPitch + x * 4, 4);
-                    if (pixel != (Color(pattern, area) | 0xff000000u)) {
+                    if (pixel != expected) {
                         std::fprintf(stderr, "Pixel mismatch stage=%u xy=%u,%u actual=%08lx expected=%08lx\n",
-                                     stage, x, y, pixel, Color(pattern, area) | 0xff000000u);
+                                     stage, x, y, pixel, expected);
                         InterlockedExchange(&control->failed, 1);
                         return 5;
                     }
@@ -159,7 +216,7 @@ int wmain(int argc, wchar_t** argv) {
         checked = stage;
         InterlockedExchange(&control->ack, stage);
     }
-    const bool ok = checked == 9 && !control->failed;
+    const bool ok = checked == 13 && !control->failed;
     UnmapViewOfFile(control);
     CloseHandle(mapping);
     CloseHandle(parent);
@@ -181,11 +238,15 @@ bool GPU(IDirect3DDevice8* device, D3D8Timing::Sample&, void*) {
     const unsigned stage = static_cast<unsigned>(control->stage);
     if (!stage || stage == 7)
         return false;
-    const unsigned side = stage == 9 ? static_cast<unsigned>(control->eye) : (stage & 1);
+    const bool panel = stage >= 10 && stage <= 12, pair = stage == 9 || stage == 13;
+    const unsigned side = panel ? 0 : pair ? static_cast<unsigned>(control->eye) : (stage & 1);
     VRIPC::EyeMetadata meta{};
-    meta.frameId = stage == 9 ? 20 + side : stage + 1;
+    meta.frameId = panel ? 100 + stage : pair ? (stage == 9 ? 20 : 40) + side : stage + 1;
     meta.tick = GetTickCount();
-    meta.poseValid = VRIPC::kSceneFrame;
+    meta.poseValid = stage == 11   ? VRIPC::kGpuStockMenuFrame
+                     : stage == 12 ? VRIPC::kScopeFrame
+                     : panel       ? VRIPC::kUiFrame
+                                   : VRIPC::kSceneFrame;
     meta.headOrientation[3] = 1;
     for (float& f : meta.fov)
         f = 1;
@@ -311,6 +372,12 @@ int wmain(int argc, wchar_t** argv) {
     for (unsigned i = 0; i < 8; ++i)
         draw(8);
     assert(D3D8Capture::Snapshot().captured == before); // No CPU capture after GPU acceptance.
+    VRIPC::EyeMetadata unsupportedPanel{};
+    unsupportedPanel.tick = GetTickCount();
+    unsupportedPanel.frameId = 50;
+    unsupportedPanel.poseValid = VRIPC::kUiFrame;
+    assert(D3D8GPU::Try(reinterpret_cast<IUnknown*>(device), 0, unsupportedPanel) ==
+           D3D8GPU::Result::Fallback);
     if (!dxvk) {
         parameters.BackBufferFormat = D3DFMT_X8R8G8B8;
         assert(SUCCEEDED(device->Reset(&parameters)));
@@ -330,6 +397,44 @@ int wmain(int argc, wchar_t** argv) {
         Sleep(1);
     }
     assert(!control->failed && control->ack == 9);
+    for (unsigned stage : {10u, 11u, 12u}) {
+        if (stage == 11) {
+            parameters.BackBufferWidth = 1280;
+            parameters.BackBufferHeight = 960;
+            assert(SUCCEEDED(device->Reset(&parameters)));
+        }
+        InterlockedExchange(&control->stage, stage);
+        const DWORD start = GetTickCount();
+        while (control->ack != static_cast<LONG>(stage) && !control->failed &&
+               GetTickCount() - start < 5000) {
+            draw(stage);
+            Sleep(1);
+        }
+        assert(!control->failed && control->ack == static_cast<LONG>(stage));
+        const auto beforePanel = D3D8Capture::Snapshot().captured;
+        for (unsigned i = 0; i < 5; ++i)
+            draw(stage);
+        assert(D3D8Capture::Snapshot().captured == beforePanel);
+    }
+    parameters.BackBufferWidth = 128;
+    parameters.BackBufferHeight = 96;
+    assert(SUCCEEDED(device->Reset(&parameters)));
+    InterlockedExchange(&control->eye, 0);
+    InterlockedExchange(&control->stage, 13);
+    for (unsigned i = 0; i < 5; ++i) {
+        draw(13);
+        Sleep(1);
+    }
+    assert(control->ack == 12);
+    const auto resume = GetTickCount();
+    while (control->ack != 13 && !control->failed && GetTickCount() - resume < 5000) {
+        InterlockedExchange(&control->eye, 0);
+        draw(13);
+        InterlockedExchange(&control->eye, 1);
+        draw(14);
+        Sleep(1);
+    }
+    assert(!control->failed && control->ack == 13);
     InterlockedExchange(&control->finish, 1);
     assert(WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0);
     DWORD code = 1;
@@ -341,8 +446,8 @@ int wmain(int argc, wchar_t** argv) {
     d3d->Release();
     DestroyWindow(window);
     MH_Uninitialize();
-    std::printf("%s x86 D3D8 -> x64 host: exact pixels, complete stereo pair, direct GPU upload, "
-                "resize/Reset and CPU fallback/recovery passed.\n",
+    std::printf("%s x86 D3D8 -> x64 host: exact pixels, GPU panels and crop, complete stereo pair, direct "
+                "GPU upload, resize/Reset and CPU fallback/recovery passed.\n",
                 dxvk ? "DXVK" : "On12");
     UnmapViewOfFile(control);
     CloseHandle(mapping);

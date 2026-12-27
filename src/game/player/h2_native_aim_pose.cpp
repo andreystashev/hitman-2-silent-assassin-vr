@@ -1,5 +1,6 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "h2_skeleton_reader.hpp"
 #include "shared/h2_exe_profile.hpp"
 #include "MinHook.h"
 #include "h2_native_aim_pose.hpp"
@@ -86,12 +87,6 @@ bool ReadBytes(std::uintptr_t at, void* out, std::size_t size) {
 template <class T> bool Read(std::uintptr_t at, T& out) {
     return ReadBytes(at, &out, sizeof out);
 }
-struct Reader {
-    template <class T> bool operator()(std::uintptr_t at, T& out) const { return Read(at, out); }
-    bool ReadDefinitions(std::uintptr_t at, H2Skeleton::Definition* out, unsigned count) const {
-        return ReadBytes(at, out, std::size_t(count) * sizeof(*out));
-    }
-};
 bool Match(std::uintptr_t at, const unsigned char* bytes, std::size_t n) {
     unsigned char found[32]{};
     return n <= sizeof found && ReadBytes(at, found, n) &&
@@ -292,16 +287,16 @@ bool Capture(std::uintptr_t stack, Key& key, H2Skeleton::Metadata& metadata, uns
           NativeGrip::IsPistolOwned(next.player, 0)))
         return fail(4);
     H2HandLayout::Hand hand, other;
-    if (!H2HandLayout::ReadHand(image, next.player, 1, Reader{}, hand) ||
-        !H2HandLayout::ReadHand(image, next.player, 0, Reader{}, other))
+    if (!H2HandLayout::ReadHand(image, next.player, 1, H2Skeleton::ProcessReader{}, hand) ||
+        !H2HandLayout::ReadHand(image, next.player, 0, H2Skeleton::ProcessReader{}, other))
         return fail(5);
     next.itemRef = hand.active ? hand.reference : 0;
     next.otherItemRef = other.active ? other.reference : 0;
     next.recenter = static_cast<std::uint32_t>(VRBridge::RecenterAck());
     H2Skeleton::Metadata m;
-    if (!H2Skeleton::Load(image, next.player, Reader{}, m) || m.count != count || m.lookup != next.lookup ||
-        !H2Skeleton::Animated(image, m, Reader{}, animated) || animated != next.bones ||
-        !Writable(next.descriptors, std::size_t(count) * Stride))
+    if (!H2Skeleton::Load(image, next.player, H2Skeleton::ProcessReader{}, m) || m.count != count ||
+        m.lookup != next.lookup || !H2Skeleton::Animated(image, m, H2Skeleton::ProcessReader{}, animated) ||
+        animated != next.bones || !Writable(next.descriptors, std::size_t(count) * Stride))
         return fail(6);
     next.base = m.base;
     next.resources = m.resources;
@@ -344,8 +339,8 @@ bool CaptureLocal(const H2LocalBodyPose::Ticket& ticket, std::uintptr_t modifier
           NativeGrip::IsPistolOwned(player, 1)))
         return false;
     H2HandLayout::Hand hand, other;
-    if (!H2HandLayout::ReadHand(image, player, 1, Reader{}, hand) ||
-        !H2HandLayout::ReadHand(image, player, 0, Reader{}, other))
+    if (!H2HandLayout::ReadHand(image, player, 1, H2Skeleton::ProcessReader{}, hand) ||
+        !H2HandLayout::ReadHand(image, player, 0, H2Skeleton::ProcessReader{}, other))
         return false;
     next.itemRef = hand.active ? hand.reference : 0;
     next.otherItemRef = other.active ? other.reference : 0;
@@ -353,9 +348,10 @@ bool CaptureLocal(const H2LocalBodyPose::Ticket& ticket, std::uintptr_t modifier
     H2Skeleton::Metadata m;
     Mask mask{};
     unsigned modifierCount = 0;
-    if (!H2Skeleton::Load(image, player, Reader{}, m) || m.primitive - m.resources != primitive ||
-        !Read(modifier + 9, modifierCount) || modifierCount != m.count || !BodyMask(m, mask) ||
-        mask != ticket.body || !H2Skeleton::Animated(image, m, Reader{}, animated) ||
+    if (!H2Skeleton::Load(image, player, H2Skeleton::ProcessReader{}, m) ||
+        m.primitive - m.resources != primitive || !Read(modifier + 9, modifierCount) ||
+        modifierCount != m.count || !BodyMask(m, mask) || mask != ticket.body ||
+        !H2Skeleton::Animated(image, m, H2Skeleton::ProcessReader{}, animated) ||
         animated != reinterpret_cast<std::uintptr_t>(bones) ||
         !Writable(animated, std::size_t(m.count) * sizeof(LocalRecord)))
         return false;
@@ -589,9 +585,11 @@ bool GetNativeClavicles(std::uintptr_t player, const H2Skeleton::Metadata& metad
     std::uintptr_t modifier = 0, source = 0, animated = 0;
     H2HandLayout::Hand hand, other;
     if (!Read(player + 0x6c, modifier) || modifier != key.modifier || !Read(player + 0x5c, source) ||
-        source != key.source || !H2Skeleton::Animated(image, metadata, Reader{}, animated) ||
-        animated != key.bones || !H2HandLayout::ReadHand(image, player, 1, Reader{}, hand) ||
-        !H2HandLayout::ReadHand(image, player, 0, Reader{}, other) ||
+        source != key.source ||
+        !H2Skeleton::Animated(image, metadata, H2Skeleton::ProcessReader{}, animated) ||
+        animated != key.bones ||
+        !H2HandLayout::ReadHand(image, player, 1, H2Skeleton::ProcessReader{}, hand) ||
+        !H2HandLayout::ReadHand(image, player, 0, H2Skeleton::ProcessReader{}, other) ||
         (hand.active ? hand.reference : 0) != key.itemRef ||
         (other.active ? other.reference : 0) != key.otherItemRef)
         return false;
