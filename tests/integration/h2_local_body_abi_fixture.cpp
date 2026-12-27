@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
     expectedBones = bones.data();
     expectedPrimitive = 0x100;
     H2Skeleton::Metadata metadata;
-    Check(H2Skeleton::Load(image, player, Reader{}, metadata),
+    Check(H2Skeleton::Load(image, player, H2Skeleton::ProcessReader{}, metadata),
           "private supported player and outfit layout loads");
     H2LocalBodyPose::Ticket ticket;
     ticket.valid = true;
