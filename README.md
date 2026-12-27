@@ -4,7 +4,7 @@
 
 An unofficial PC VR mod for **Hitman 2: Silent Assassin (2002)**. Play the original campaign in stereo with head tracking, motion-controlled hands and the game's own missions, AI and save system. You need a supported Steam or GOG copy.
 
-If you enjoy this mod, you can **[support its development on Boosty](https://boosty.to/andreystashev)**.
+Support development on Boosty with a **[one-time donation](https://boosty.to/andreystashev/donate)** (no subscription required) or a [monthly subscription](https://boosty.to/andreystashev).
 
 ## What you can do in VR
 
