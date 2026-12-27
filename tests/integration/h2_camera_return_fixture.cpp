@@ -385,8 +385,8 @@ int main() {
                 NativeWorldItems::bodyGrip = mask;
                 anchorWitness = {};
                 callback();
-                Check(anchorWitness.valid && anchorWitness.anchor.x == 6 && anchorWitness.anchor.z == -20,
-                      "both grips and releases keep animated eye XZ, including a missing skeleton frame");
+                Check(anchorWitness.valid && anchorWitness.anchor.x == 0 && anchorWitness.anchor.z == -20,
+                      "both grips and releases keep the same stabilized lateral eye and live depth, including a missing skeleton frame");
                 Put(cache, mask == 1 ? 0u : root);
             }
             settings.headBoneAnchor = false;
